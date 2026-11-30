@@ -91,3 +91,38 @@ Describe 'Preflight Automation job does not mutate devices' {
         Should -Invoke Get-DefenderMachines -Times 0 -Exactly
     }
 }
+
+Describe 'Offline inert pilot parameter check' {
+    BeforeEach {
+        $sandbox = Join-Path $TestDrive 'pilot'
+        $scripts = New-Item -ItemType Directory -Path (Join-Path $sandbox 'scripts') -Force
+        $infra = New-Item -ItemType Directory -Path (Join-Path $sandbox 'infra') -Force
+        $check = Join-Path $scripts.FullName 'preflight.ps1'
+        Copy-Item (Join-Path $PSScriptRoot '../scripts/preflight.ps1') $check
+        $parametersPath = Join-Path $infra.FullName 'main.parameters.json'
+        $template = Get-Content (Join-Path $PSScriptRoot '../infra/main.parameters.json') -Raw | ConvertFrom-Json -AsHashtable
+        foreach ($name in @('disableEnabled', 'deleteEnabled', 'intuneDynamicGroupEnabled', 'defenderDynamicGroupEnabled')) {
+            $template.parameters[$name].value = $false
+        }
+        foreach ($name in @('intuneCheckInExtensionAttributeNumber', 'defenderCheckInExtensionAttributeNumber')) {
+            $template.parameters[$name].value = 0
+        }
+    }
+
+    It 'accepts explicit inert values with no Azure helpers loaded' {
+        $template | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $parametersPath
+        & $check -CheckInertPilotParameters | Should -Be 'Inert pilot parameters verified locally.'
+    }
+
+    It 'rejects <name> with value <value>' -ForEach @(
+        @{ name = 'disableEnabled'; value = $true }, @{ name = 'deleteEnabled'; value = $true },
+        @{ name = 'intuneCheckInExtensionAttributeNumber'; value = 14 },
+        @{ name = 'defenderCheckInExtensionAttributeNumber'; value = 15 },
+        @{ name = 'intuneCheckInExtensionAttributeNumber'; value = '0' },
+        @{ name = 'defenderDynamicGroupEnabled'; value = $true }
+    ) {
+        $template.parameters[$name].value = $value
+        $template | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $parametersPath
+        { & $check -CheckInertPilotParameters } | Should -Throw "*Inert pilot requires '$name'*"
+    }
+}

@@ -50,6 +50,10 @@ Start with the preflight error and the corresponding authoritative system:
 - Automation job streams for per-device restricted administrative unit or telemetry failures.
 - Logic App run history for delivery failures.
 
+The initial direct exclusion membership snapshot also protects extension-attribute sync. Before a disable, and both before archiving and after archiving for deletion, the runbook reads direct exclusion membership and the exact Entra device again. A failed refresh or changed identity, account state, or Entra sign-in timestamp skips the lifecycle write. If the final check fails, the completed archive is retained. These reads and the write are separate requests, and Intune and Defender telemetry still comes from the run's earlier snapshots.
+
+An over-limit delete batch stops lifecycle actions when deletion is enabled. With deletion disabled the run warns and continues eligible disables and dry-run reporting.
+
 If Defender sources are unavailable, the run skips disable/delete actions rather than treating missing telemetry as inactivity. Missing LAPS or BitLocker data alone does not block deletion, but archive retrieval or Key Vault write failure blocks deletion for that device.
 
 ## Operational notes
