@@ -1,10 +1,40 @@
 param(
   [switch] $SkipAutomationJob,
-  [int] $AutomationJobTimeoutMinutes = 15
+  [int] $AutomationJobTimeoutMinutes = 15,
+  [switch] $CheckInertPilotParameters
 )
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+if ($CheckInertPilotParameters) {
+  $path = Join-Path $PSScriptRoot '../infra/main.parameters.json'
+  $template = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json -AsHashtable
+  if ($template -isnot [System.Collections.IDictionary] -or $template['parameters'] -isnot [System.Collections.IDictionary]) {
+    throw 'Inert pilot requires a JSON parameter map in infra/main.parameters.json.'
+  }
+  $expected = [ordered]@{
+    disableEnabled = $false
+    deleteEnabled = $false
+    intuneCheckInExtensionAttributeNumber = 0
+    defenderCheckInExtensionAttributeNumber = 0
+    intuneDynamicGroupEnabled = $false
+    defenderDynamicGroupEnabled = $false
+  }
+  foreach ($name in $expected.Keys) {
+    $parameter = $template['parameters'][$name]
+    if ($parameter -is [System.Collections.IDictionary]) {
+      $value = $parameter['value']
+      $validType = if ($expected[$name] -is [bool]) { $value -is [bool] } else { $value -is [long] -or $value -is [int] }
+      if ($validType -and $value -eq $expected[$name]) {
+        continue
+      }
+    }
+    throw "Inert pilot requires '$name' to have the literal JSON value $($expected[$name] | ConvertTo-Json -Compress) in infra/main.parameters.json."
+  }
+  Write-Output 'Inert pilot parameters verified locally.'
+  return
+}
+
 . (Join-Path $PSScriptRoot 'PermissionRequirements.ps1')
 
 function Start-PreflightAutomationJob {

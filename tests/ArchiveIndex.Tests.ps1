@@ -134,6 +134,7 @@ Describe 'Version-bound archive index writer' {
     }
 
     It 'blocks DELETE and reports only safe orphan correlation when the index write fails' {
+        Mock Assert-DeviceLifecycleEligibility {}
         Mock Get-DeviceCleanupSettings {
             [pscustomobject]@{
                 VaultName='archive-vault';SecretPrefix='archive';PrimaryArchiveUserCollectionEnabled=$false
