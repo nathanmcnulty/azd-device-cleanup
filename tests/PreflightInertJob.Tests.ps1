@@ -25,10 +25,11 @@ Describe 'Preflight Automation job does not mutate devices' {
     }
 
     It 'passes explicit zero attribute slots and false lifecycle flags to the published runbook' {
-        $job = Start-PreflightAutomationJob -ResourceGroupName 'rg-offline' -AutomationAccountName 'aa-offline' -RunbookName 'cleanup' -AdvancedHuntingEnabled $true -LogicAppNotificationsEnabled $true
+        $job = Start-PreflightAutomationJob -ResourceGroupName 'rg-offline' -AutomationAccountName 'aa-offline' -RunbookName 'cleanup' -AdvancedHuntingEnabled $true -LogicAppNotificationsEnabled $true -ExcludedDeviceGroupId 'ec566a08-466a-4288-922b-fd6a4bffc486'
         $job.JobId | Should -Be 'offline-job'
         Should -Invoke Start-AzAutomationRunbook -Times 1 -Exactly -ParameterFilter { $ResourceGroupName -eq 'rg-offline' -and $AutomationAccountName -eq 'aa-offline' -and $Name -eq 'cleanup' }
         $parameters = $script:submittedParameters
+        $parameters.ExcludedDeviceGroupId | Should -Be 'ec566a08-466a-4288-922b-fd6a4bffc486'
         $parameters.DisableEnabled | Should -Be 'false'
         $parameters.DeleteEnabled | Should -Be 'false'
         $parameters.IntuneCheckInAttributeNumber | Should -Be '0'

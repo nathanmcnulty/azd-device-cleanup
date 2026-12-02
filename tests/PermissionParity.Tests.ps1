@@ -9,13 +9,9 @@ Describe 'Conditional permission and configuration parity' {
     $script:bicep=Get-Content -Raw (Join-Path $repoRoot 'infra/main.bicep')
     $script:parameters=Get-Content -Raw (Join-Path $repoRoot 'infra/main.parameters.json')|ConvertFrom-Json
     $tokens=$null;$errors=$null
-    $postAst=[Management.Automation.Language.Parser]::ParseFile((Join-Path $repoRoot 'scripts/postprovision.ps1'),[ref]$tokens,[ref]$errors)
-    foreach($definition in @($postAst.EndBlock.Statements|Where-Object{$_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -in @('Sync-GraphAppRoleAssignments','Get-OptionalEnvironmentValue','ConvertTo-BooleanValue')})){. ([scriptblock]::Create($definition.Extent.Text))}
     $preflightAst=[Management.Automation.Language.Parser]::ParseFile((Join-Path $repoRoot 'scripts/preflight.ps1'),[ref]$tokens,[ref]$errors)
     $preflightOptional=@($preflightAst.EndBlock.Statements|Where-Object{$_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -eq 'Get-OptionalEnvironmentValue'})[0]
     . ([scriptblock]::Create($preflightOptional.Extent.Text.Replace('function Get-OptionalEnvironmentValue','function Get-PreflightOptionalEnvironmentValue')))
-    function Ensure-AppRoleAssignments { param($PrincipalId,$ResourceServicePrincipal,$PermissionNames,$ExistingAssignments) }
-    function Remove-AppRoleAssignments { param($PrincipalId,$ResourceServicePrincipal,$PermissionNames,$ExistingAssignments) }
   }
 
   It 'includes the Intune read role exactly when heartbeat or primary collection needs it' -ForEach @(
@@ -37,35 +33,9 @@ Describe 'Conditional permission and configuration parity' {
     }
   }
 
-  It 'executes the production ensure/remove path for every Intune consumer combination' -ForEach @(
-    @{Slot=0;Primary=$false;ExpectedEnsure=$false;ExpectedRemove=$true}, @{Slot=14;Primary=$false;ExpectedEnsure=$true;ExpectedRemove=$false},
-    @{Slot=0;Primary=$true;ExpectedEnsure=$true;ExpectedRemove=$false}, @{Slot=14;Primary=$true;ExpectedEnsure=$true;ExpectedRemove=$false}
-  ) {
-    $script:ensured=@();$script:removed=@()
-    Mock Ensure-AppRoleAssignments { $script:ensured=@($PermissionNames) }
-    Mock Remove-AppRoleAssignments { $script:removed+=@($PermissionNames) }
-    $roles=@(Sync-GraphAppRoleAssignments -PrincipalId 'principal' -GraphServicePrincipal ([pscustomobject]@{id='graph'}) -ExistingAssignments ([Collections.ArrayList]::new()) -IntuneCheckInAttributeNumber $Slot -PrimaryArchiveUserCollectionEnabled $Primary -AdvancedHuntingEnabled $false)
-    ($script:ensured -contains 'DeviceManagementManagedDevices.Read.All') | Should -Be $ExpectedEnsure
-    ($script:removed -contains 'DeviceManagementManagedDevices.Read.All') | Should -Be $ExpectedRemove
-    $roles | Should -Not -Contain 'User.Read.All'
-    $script:ensured | Should -Not -Contain 'User.Read.All'
-    $script:removed | Should -Not -Contain 'User.Read.All'
-  }
-
-  It 'defaults a retained postprovision environment without the new flag to false' {
-    $previous=[Environment]::GetEnvironmentVariable('PRIMARY_ARCHIVE_USER_COLLECTION_ENABLED')
-    try {
-      [Environment]::SetEnvironmentVariable('PRIMARY_ARCHIVE_USER_COLLECTION_ENABLED',$null)
-      $script:AzdEnvironmentValues=@{}
-      $value=Get-OptionalEnvironmentValue -Name 'PRIMARY_ARCHIVE_USER_COLLECTION_ENABLED' -Default 'false'
-      (ConvertTo-BooleanValue -Name 'PRIMARY_ARCHIVE_USER_COLLECTION_ENABLED' -Value $value) | Should -BeFalse
-    }
-    finally { [Environment]::SetEnvironmentVariable('PRIMARY_ARCHIVE_USER_COLLECTION_ENABLED',$previous) }
-  }
-
   It 'defaults a retained preflight environment without the new flag to false' {
     $value=Get-PreflightOptionalEnvironmentValue -EnvironmentValues @{} -Name 'PRIMARY_ARCHIVE_USER_COLLECTION_ENABLED' -Default 'false'
-    (ConvertTo-BooleanValue -Name 'PRIMARY_ARCHIVE_USER_COLLECTION_ENABLED' -Value $value) | Should -BeFalse
+    $value | Should -BeExactly 'false'
   }
 
   It 'keeps the permission helper side-effect-free in its caller scope' {
@@ -81,10 +51,9 @@ Describe 'Conditional permission and configuration parity' {
     $script:parameters.parameters.primaryArchiveUserCollectionEnabled.value | Should -BeFalse
     $script:bicep | Should -Match 'param primaryArchiveUserCollectionEnabled bool = false'
     $script:bicep | Should -Match 'output PRIMARY_ARCHIVE_USER_COLLECTION_ENABLED'
-    $script:post | Should -Match '__PRIMARY_ARCHIVE_USER_COLLECTION_ENABLED__'
+    $script:post | Should -Match 'PrimaryArchiveUserCollectionEnabled = \$outputs\.PRIMARY_ARCHIVE_USER_COLLECTION_ENABLED\.value'
     $script:runbook | Should -Match '__PRIMARY_ARCHIVE_USER_COLLECTION_ENABLED__'
     $script:preflight | Should -Match "PrimaryArchiveUserCollectionEnabled = 'false'"
-    $script:post | Should -Match "Get-OptionalEnvironmentValue -Name 'PRIMARY_ARCHIVE_USER_COLLECTION_ENABLED' -Default 'false'"
     $script:preflight | Should -Match "Get-OptionalEnvironmentValue -EnvironmentValues [`$]envValues -Name 'PRIMARY_ARCHIVE_USER_COLLECTION_ENABLED' -Default 'false'"
   }
 

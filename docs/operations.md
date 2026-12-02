@@ -18,7 +18,7 @@ The supported administrator path is:
 azd init -t nathanmcnulty/azd-device-cleanup && azd up
 ```
 
-Rerun `azd up` after reviewing configuration changes. The post-provision hook reconciles workload permissions and groups, publishes the runbook, and links the schedule. Existing devices already disabled by an earlier run are not restored by rerunning the deployment.
+The provisioning hooks stop on an existing or partially provisioned target. Use the [maintenance procedure](configuration.md#existing-deployments) for schedule changes, activation, and recovery. Changes to scheduling do not restore devices disabled by an earlier run.
 
 ## Logic App notifications and reporting
 
@@ -26,7 +26,7 @@ The deployment now creates an **Azure Logic App Consumption workflow** for clean
 
 - The runbook posts a normalized JSON summary at the end of each successful run and whenever a run fails.
 - The Logic App always records the event in workflow run history.
-- If you set `logicAppNotificationWebhookUrl`, the Logic App also forwards the same JSON payload to that downstream webhook.
+- To forward the same JSON payload downstream, configure a destination through a [separately approved secret-handling process](configuration.md#notification-destination).
 
 This keeps the Azure deployment fully automated without requiring pre-authorized connector resources. A simple first use is to point the webhook at a Teams workflow trigger, another Logic App, or any internal HTTP endpoint that should receive cleanup alerts.
 

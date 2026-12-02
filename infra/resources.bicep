@@ -56,7 +56,6 @@ param secretNamePrefix string
 @description('Retention period in days for Key Vault soft delete recovery.')
 param retentionInDays int
 
-var keyVaultSecretsOfficerRoleId = subscriptionResourceId('Microsoft.Authorization/roleDefinitions', 'b86a8fe4-44ce-4948-aee5-eccb2c155cd7')
 resource keyVault 'Microsoft.KeyVault/vaults@2023-07-01' = {
   name: keyVaultName
   location: location
@@ -258,16 +257,6 @@ resource notificationWorkflow 'Microsoft.Logic/workflows@2019-05-01' = if (logic
       }
     }
     state: 'Enabled'
-  }
-}
-
-resource automationKeyVaultAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
-  scope: keyVault
-  name: guid(keyVault.id, automationAccount.name, 'KeyVaultSecretsOfficer')
-  properties: {
-    principalId: automationAccount.identity.principalId
-    principalType: 'ServicePrincipal'
-    roleDefinitionId: keyVaultSecretsOfficerRoleId
   }
 }
 

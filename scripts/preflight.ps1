@@ -21,10 +21,10 @@ if ($CheckInertPilotParameters) {
     defenderDynamicGroupEnabled = $false
   }
   $templateMappings = @{
-    disableEnabled = '${DEVICE_CLEANUP_EFFECTIVE_DEVICE_DISABLE_ENABLED}'
-    deleteEnabled = '${DEVICE_CLEANUP_EFFECTIVE_DEVICE_DELETE_ENABLED}'
-    intuneCheckInExtensionAttributeNumber = '${DEVICE_CLEANUP_EFFECTIVE_INTUNE_CHECKIN_ATTRIBUTE_NUMBER}'
-    defenderCheckInExtensionAttributeNumber = '${DEVICE_CLEANUP_EFFECTIVE_DEFENDER_CHECKIN_ATTRIBUTE_NUMBER}'
+    disableEnabled = '${DEVICE_CLEANUP_SET_DEVICE_DISABLE_ENABLED}'
+    deleteEnabled = '${DEVICE_CLEANUP_SET_DEVICE_DELETE_ENABLED}'
+    intuneCheckInExtensionAttributeNumber = '${DEVICE_CLEANUP_SET_INTUNE_CHECKIN_ATTRIBUTE_NUMBER}'
+    defenderCheckInExtensionAttributeNumber = '${DEVICE_CLEANUP_SET_DEFENDER_CHECKIN_ATTRIBUTE_NUMBER}'
   }
   foreach ($name in $expected.Keys) {
     $parameter = $template['parameters'][$name]
@@ -45,6 +45,7 @@ if ($CheckInertPilotParameters) {
 }
 
 . (Join-Path $PSScriptRoot 'PermissionRequirements.ps1')
+. (Join-Path $PSScriptRoot 'DeploymentIntent.ps1')
 
 function Start-PreflightAutomationJob {
   param(
@@ -52,7 +53,8 @@ function Start-PreflightAutomationJob {
     [Parameter(Mandatory = $true)] [string] $AutomationAccountName,
     [Parameter(Mandatory = $true)] [string] $RunbookName,
     [bool] $AdvancedHuntingEnabled,
-    [bool] $LogicAppNotificationsEnabled
+    [bool] $LogicAppNotificationsEnabled,
+    [string] $ExcludedDeviceGroupId
   )
 
   # Zero slots suppress extension-attribute PATCHes while preserving the
@@ -66,6 +68,7 @@ function Start-PreflightAutomationJob {
     AdvancedHuntingEnabled = if ($AdvancedHuntingEnabled) { 'true' } else { 'false' }
     NotifyOnNoAction = if ($LogicAppNotificationsEnabled) { 'true' } else { 'false' }
   }
+  if ($ExcludedDeviceGroupId) { $jobParameters.ExcludedDeviceGroupId = $ExcludedDeviceGroupId }
   Start-AzAutomationRunbook -ResourceGroupName $ResourceGroupName -AutomationAccountName $AutomationAccountName -Name $RunbookName -Parameters $jobParameters
 }
 
@@ -567,12 +570,28 @@ $envValues = Get-AzdEnvironmentValues -RepositoryRoot $repoRoot
 
 $subscriptionId = Get-RequiredEnvironmentValue -EnvironmentValues $envValues -Name 'AZURE_SUBSCRIPTION_ID'
 $tenantId = Get-RequiredEnvironmentValue -EnvironmentValues $envValues -Name 'AZURE_TENANT_ID'
-$null = az account set --subscription $subscriptionId --only-show-errors
+$selectedAccount = Invoke-DeviceCleanupAzureRead @('account', 'show')
+if ($selectedAccount.id -ne $subscriptionId -or $selectedAccount.tenantId -ne $tenantId -or $selectedAccount.environmentName -ne 'AzureCloud') {
+  throw 'The selected Azure CLI account does not match the preflight subscription, tenant and public cloud.'
+}
 $environmentName = Get-RequiredEnvironmentValue -EnvironmentValues $envValues -Name 'AZURE_ENV_NAME'
 $resourceGroupName = Get-RequiredEnvironmentValue -EnvironmentValues $envValues -Name 'AZURE_RESOURCE_GROUP'
 $automationAccountName = Get-RequiredEnvironmentValue -EnvironmentValues $envValues -Name 'AUTOMATION_ACCOUNT_NAME'
 $runbookName = Get-RequiredEnvironmentValue -EnvironmentValues $envValues -Name 'AUTOMATION_RUNBOOK_NAME'
+$scheduleName = Get-RequiredEnvironmentValue -EnvironmentValues $envValues -Name 'AUTOMATION_SCHEDULE_NAME'
+$automationAccountId = "/subscriptions/$subscriptionId/resourceGroups/$resourceGroupName/providers/Microsoft.Automation/automationAccounts/$automationAccountName"
+$verifiedAccount = Get-DeviceCleanupArmResource $automationAccountId '2024-10-23'
+if ($verifiedAccount.tags.'azd-env-name' -ne $environmentName -or $verifiedAccount.tags.purpose -ne 'device-cleanup') {
+  throw 'The Automation account does not belong to the selected Device Cleanup environment.'
+}
+$link = Get-DeviceCleanupScheduleLink $automationAccountId $runbookName $scheduleName
+if (-not $link) { throw 'The exact schedule link could not be verified. Follow docs/configuration.md#existing-deployments.' }
+$linkEvidence = Get-DeviceCleanupLinkEvidence $link
+Write-Host ('DEVICE_CLEANUP_SCHEDULE ' + ($linkEvidence | ConvertTo-Json -Compress))
 $automationPrincipalId = Get-RequiredEnvironmentValue -EnvironmentValues $envValues -Name 'AUTOMATION_ACCOUNT_PRINCIPAL_ID'
+if ($verifiedAccount.identity.principalId -ne $automationPrincipalId -or $verifiedAccount.identity.tenantId -ne $tenantId) {
+  throw 'The Automation account identity does not match the selected deployment.'
+}
 $keyVaultName = Get-RequiredEnvironmentValue -EnvironmentValues $envValues -Name 'DEVICE_ARCHIVE_KEY_VAULT_NAME'
 $deviceArchiveRetentionInDays = Get-OptionalEnvironmentValue -EnvironmentValues $envValues -Name 'DEVICE_ARCHIVE_RETENTION_IN_DAYS'
 $advancedHuntingEnabled = ConvertTo-BooleanValue -Name 'ADVANCED_HUNTING_ENABLED' -Value (Get-RequiredEnvironmentValue -EnvironmentValues $envValues -Name 'ADVANCED_HUNTING_ENABLED')
@@ -628,6 +647,14 @@ if ($runbook.State -ne 'Published') {
   throw "Runbook '$runbookName' is not published. Current state: $($runbook.State)"
 }
 
+if ($link.properties.parameters.ContainsKey('ExcludedDeviceGroupId')) {
+  $pinnedExclusion = $link.properties.parameters.ExcludedDeviceGroupId
+  if ($pinnedExclusion -isnot [string] -or $pinnedExclusion -notmatch '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' -or
+      ($exclusionGroupObjectId -and $exclusionGroupObjectId -ne $pinnedExclusion)) {
+    throw 'The pinned exclusion group is invalid or differs from the configured group. Inspect the scheduled argument before validation.'
+  }
+  $exclusionGroupObjectId = $pinnedExclusion
+}
 $exclusionGroup = Resolve-ExclusionGroup -EnvironmentName $environmentName -ConfiguredGroupId $exclusionGroupObjectId -ConfiguredGroupName $exclusionGroupName
 if (-not $exclusionGroup.securityEnabled -or $exclusionGroup.mailEnabled) {
   throw "Exclusion group '$($exclusionGroup.displayName)' is not a security-only Microsoft Entra group."
@@ -637,7 +664,7 @@ if (@($exclusionGroup.groupTypes) -contains 'DynamicMembership') {
   throw "Exclusion group '$($exclusionGroup.displayName)' uses dynamic membership. Use an assigned security group for exclusions."
 }
 
-if ($intuneDynamicGroupEnabled) {
+if ($intuneDynamicGroupEnabled -and ($intuneCheckInAttributeNumber -gt 0 -or $intuneDynamicGroupRule)) {
   $intuneDynamicGroup = Resolve-DynamicGroup -EnvironmentName $environmentName -SourceLabel 'Intune' -ConfiguredName $intuneDynamicGroupName
   if (-not $intuneDynamicGroup.securityEnabled -or $intuneDynamicGroup.mailEnabled) {
     throw "Intune dynamic group '$($intuneDynamicGroup.displayName)' is not a security-only Microsoft Entra group."
@@ -657,7 +684,7 @@ if ($intuneDynamicGroupEnabled) {
   }
 }
 
-if ($defenderDynamicGroupEnabled) {
+if ($defenderDynamicGroupEnabled -and ($defenderCheckInAttributeNumber -gt 0 -or $defenderDynamicGroupRule)) {
   $defenderDynamicGroup = Resolve-DynamicGroup -EnvironmentName $environmentName -SourceLabel 'Defender' -ConfiguredName $defenderDynamicGroupName
   if (-not $defenderDynamicGroup.securityEnabled -or $defenderDynamicGroup.mailEnabled) {
     throw "Defender dynamic group '$($defenderDynamicGroup.displayName)' is not a security-only Microsoft Entra group."
@@ -696,7 +723,7 @@ Write-Host "Preflight checks passed for permissions, Key Vault RBAC/configuratio
 
 if (-not $SkipAutomationJob) {
   $automationValidationStartedAtUtc = (Get-Date).ToUniversalTime()
-  $job = Start-PreflightAutomationJob -ResourceGroupName $resourceGroupName -AutomationAccountName $automationAccountName -RunbookName $runbookName -AdvancedHuntingEnabled $advancedHuntingEnabled -LogicAppNotificationsEnabled $logicAppNotificationsEnabled
+  $job = Start-PreflightAutomationJob -ResourceGroupName $resourceGroupName -AutomationAccountName $automationAccountName -RunbookName $runbookName -AdvancedHuntingEnabled $advancedHuntingEnabled -LogicAppNotificationsEnabled $logicAppNotificationsEnabled -ExcludedDeviceGroupId $exclusionGroup.id
 
   $deadline = (Get-Date).ToUniversalTime().AddMinutes($AutomationJobTimeoutMinutes)
   do {

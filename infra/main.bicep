@@ -152,26 +152,40 @@ param retentionInDays int = 90
 @description('Enable a CanNotDelete management lock on the deployed resource group.')
 param enableDeleteLock bool = true
 
-var resourceToken = toLower(uniqueString(subscription().id, environmentName, location))
+@description('Approval token for the reviewed fresh deployment plan and scope.')
+param reviewedPlan string
+
+@description('Object ID of the administrator authenticated by azd.')
+param provisioningPrincipalId string
+
+var resourceToken = replace(guid(toLower(subscription().subscriptionId), environmentName, location), '-', '')
 var tags = {
   'azd-env-name': environmentName
   environment: environmentName
   'managed-by': 'azd'
   purpose: 'device-cleanup'
   workload: 'device-cleanup'
+  'device-cleanup-plan': split(reviewedPlan, ':')[0]
+  'device-cleanup-deployment': deployment().name
 }
 var rgName = empty(resourceGroupName) ? 'rg-${environmentName}' : resourceGroupName
 var automationName = empty(automationAccountName) ? 'aa-${take(resourceToken, 20)}' : automationAccountName
 var vaultName = empty(keyVaultName) ? 'kv-${take(resourceToken, 21)}' : keyVaultName
 var logicAppWorkflowName = empty(logicAppNotificationWorkflowName) ? 'la-${take(resourceToken, 20)}-cleanup' : logicAppNotificationWorkflowName
 
-resource rg 'Microsoft.Resources/resourceGroups@2024-03-01' = {
+// azd resolves provisioningPrincipalId from its authenticated session. ARM compares the
+// approval scope with that identity and the actual deployment scope before creating resources.
+var approvedScope = '${tenant().tenantId}:${subscription().subscriptionId}:${provisioningPrincipalId}:${environmentName}:${location}:${rgName}'
+var approvedPlanParts = split(reviewedPlan, ':')
+var scopeMatches = length(approvedPlanParts) == 7 && length(approvedPlanParts[0]) == 64 && endsWith(reviewedPlan, ':${approvedScope}')
+
+resource rg 'Microsoft.Resources/resourceGroups@2024-03-01' = if (scopeMatches) {
   name: rgName
   location: location
   tags: tags
 }
 
-module resources './resources.bicep' = {
+module resources './resources.bicep' = if (scopeMatches) {
   name: 'device-cleanup-resources'
   scope: rg
   params: {
@@ -194,22 +208,27 @@ module resources './resources.bicep' = {
   }
 }
 
+output DEVICE_CLEANUP_DEPLOYMENT_NAME string = deployment().name
+output DEVICE_CLEANUP_REVIEWED_PLAN string = approvedPlanParts[0]
+output DEVICE_CLEANUP_ARM_SCOPE_MATCHED bool = scopeMatches
+output DEVICE_CLEANUP_PROVISIONING_PRINCIPAL_ID string = provisioningPrincipalId
+output DEVICE_CLEANUP_ARM_ENVIRONMENT string = environmentName
 output AZURE_LOCATION string = location
-output AZURE_RESOURCE_GROUP string = rg.name
+output AZURE_RESOURCE_GROUP string = rgName
 output AZURE_SUBSCRIPTION_ID string = subscription().subscriptionId
 output AZURE_TENANT_ID string = tenant().tenantId
-output AUTOMATION_ACCOUNT_NAME string = resources.outputs.AUTOMATION_ACCOUNT_NAME
-output AUTOMATION_ACCOUNT_PRINCIPAL_ID string = resources.outputs.AUTOMATION_ACCOUNT_PRINCIPAL_ID
-output AUTOMATION_RUNBOOK_NAME string = resources.outputs.AUTOMATION_RUNBOOK_NAME
-output AUTOMATION_RUNTIME_ENVIRONMENT_NAME string = resources.outputs.AUTOMATION_RUNTIME_ENVIRONMENT_NAME
-output AUTOMATION_SCHEDULE_NAME string = resources.outputs.AUTOMATION_SCHEDULE_NAME
+output AUTOMATION_ACCOUNT_NAME string = scopeMatches ? resources!.outputs.AUTOMATION_ACCOUNT_NAME : ''
+output AUTOMATION_ACCOUNT_PRINCIPAL_ID string = scopeMatches ? resources!.outputs.AUTOMATION_ACCOUNT_PRINCIPAL_ID : ''
+output AUTOMATION_RUNBOOK_NAME string = scopeMatches ? resources!.outputs.AUTOMATION_RUNBOOK_NAME : ''
+output AUTOMATION_RUNTIME_ENVIRONMENT_NAME string = scopeMatches ? resources!.outputs.AUTOMATION_RUNTIME_ENVIRONMENT_NAME : ''
+output AUTOMATION_SCHEDULE_NAME string = scopeMatches ? resources!.outputs.AUTOMATION_SCHEDULE_NAME : ''
 output ADVANCED_HUNTING_ENABLED string = advancedHuntingEnabled ? 'true' : 'false'
 output ADVANCED_HUNTING_LOOKBACK_DAYS string = string(advancedHuntingLookbackDays)
 output CLEANUP_SCHEDULE_FREQUENCY string = cleanupScheduleFrequency
 output CLEANUP_SCHEDULE_INTERVAL string = string(cleanupScheduleInterval)
 output CLEANUP_SCHEDULE_START_TIME string = cleanupScheduleStartTime
 output CLEANUP_SCHEDULE_TIME_ZONE string = cleanupScheduleTimeZone
-output DEVICE_ARCHIVE_KEY_VAULT_NAME string = resources.outputs.DEVICE_ARCHIVE_KEY_VAULT_NAME
+output DEVICE_ARCHIVE_KEY_VAULT_NAME string = scopeMatches ? resources!.outputs.DEVICE_ARCHIVE_KEY_VAULT_NAME : ''
 output DEVICE_ARCHIVE_RETENTION_IN_DAYS string = string(retentionInDays)
 output DEVICE_DELETE_AFTER_DAYS string = string(deviceDeleteAfterDays)
 output DEVICE_DELETE_ENABLED string = deleteEnabled ? 'true' : 'false'
@@ -225,7 +244,7 @@ output DEFENDER_DYNAMIC_GROUP_NAME string = defenderDynamicGroupName
 output DEFENDER_DYNAMIC_GROUP_RULE string = defenderDynamicGroupRule
 output DEFENDER_CHECKIN_ATTRIBUTE_NUMBER string = string(defenderCheckInExtensionAttributeNumber)
 output DEVICE_MAX_DELETE_COUNT string = string(maxDeleteCount)
-output DEVICE_SECRET_PREFIX string = resources.outputs.DEVICE_SECRET_PREFIX
+output DEVICE_SECRET_PREFIX string = scopeMatches ? resources!.outputs.DEVICE_SECRET_PREFIX : ''
 output ENABLE_DELETE_LOCK string = enableDeleteLock ? 'true' : 'false'
 output INTUNE_DYNAMIC_GROUP_ENABLED string = intuneDynamicGroupEnabled ? 'true' : 'false'
 output INTUNE_DYNAMIC_GROUP_NAME string = intuneDynamicGroupName
@@ -233,7 +252,7 @@ output INTUNE_DYNAMIC_GROUP_RULE string = intuneDynamicGroupRule
 output INTUNE_CHECKIN_ATTRIBUTE_NUMBER string = string(intuneCheckInExtensionAttributeNumber)
 output PRIMARY_ARCHIVE_USER_COLLECTION_ENABLED string = primaryArchiveUserCollectionEnabled ? 'true' : 'false'
 output LOGIC_APP_NOTIFICATIONS_ENABLED string = logicAppNotificationsEnabled ? 'true' : 'false'
-output LOGIC_APP_NOTIFICATION_WORKFLOW_NAME string = resources.outputs.LOGIC_APP_NOTIFICATION_WORKFLOW_NAME
+output LOGIC_APP_NOTIFICATION_WORKFLOW_NAME string = scopeMatches ? resources!.outputs.LOGIC_APP_NOTIFICATION_WORKFLOW_NAME : ''
 output LOGIC_APP_NOTIFY_ON_FAILURE string = logicAppNotifyOnFailure ? 'true' : 'false'
 output LOGIC_APP_NOTIFY_ON_NO_ACTION string = logicAppNotifyOnNoAction ? 'true' : 'false'
 output LOGIC_APP_NOTIFY_ON_SUCCESS string = logicAppNotifyOnSuccess ? 'true' : 'false'

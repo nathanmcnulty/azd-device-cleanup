@@ -32,7 +32,7 @@ The hooks reuse the selected Azure CLI session and its normal operating-system b
 azd init -t nathanmcnulty/azd-device-cleanup
 ```
 
-Review the selected Azure CLI account, subscription and tenant, then run `azd up` when authorized. Verify the schedule and review candidates before [explicitly enabling any device writes](docs/configuration.md#review-and-activate).
+Review the selected Azure CLI account, subscription and tenant. Generate and approve the [plan for a fresh environment](docs/configuration.md#review-and-activate) before running `azd up`. Verify the schedule and review candidates before authorizing any later [activation or schedule changes](docs/configuration.md#existing-deployments).
 
 ## What gets deployed
 
