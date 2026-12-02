@@ -1,5 +1,7 @@
 targetScope = 'resourceGroup'
 
+param existingAssets string
+
 @description('Automation Account name.')
 param automationAccountName string
 
@@ -56,7 +58,7 @@ param secretNamePrefix string
 @description('Retention period in days for Key Vault soft delete recovery.')
 param retentionInDays int
 
-resource keyVault 'Microsoft.KeyVault/vaults@2023-07-01' = {
+resource keyVault 'Microsoft.KeyVault/vaults@2023-07-01' = if (!contains(existingAssets, 'v')) {
   name: keyVaultName
   location: location
   tags: tags
@@ -76,7 +78,7 @@ resource keyVault 'Microsoft.KeyVault/vaults@2023-07-01' = {
   }
 }
 
-resource automationAccount 'Microsoft.Automation/automationAccounts@2024-10-23' = {
+resource automationAccount 'Microsoft.Automation/automationAccounts@2024-10-23' = if (!contains(existingAssets, 'a')) {
   name: automationAccountName
   location: location
   identity: {
@@ -95,8 +97,15 @@ resource automationAccount 'Microsoft.Automation/automationAccounts@2024-10-23' 
   }
 }
 
-resource runtimeEnvironment 'Microsoft.Automation/automationAccounts/runtimeEnvironments@2024-10-23' = {
-  parent: automationAccount
+resource targetAutomation 'Microsoft.Automation/automationAccounts@2024-10-23' existing = {
+  name: automationAccountName
+}
+
+resource runtimeEnvironment 'Microsoft.Automation/automationAccounts/runtimeEnvironments@2024-10-23' = if (!contains(existingAssets, 't')) {
+  parent: targetAutomation
+  dependsOn: [
+    automationAccount
+  ]
   name: automationRuntimeEnvironmentName
   location: location
   properties: {
@@ -109,8 +118,12 @@ resource runtimeEnvironment 'Microsoft.Automation/automationAccounts/runtimeEnvi
   }
 }
 
-resource runbook 'Microsoft.Automation/automationAccounts/runbooks@2024-10-23' = {
-  parent: automationAccount
+resource runbook 'Microsoft.Automation/automationAccounts/runbooks@2024-10-23' = if (!contains(existingAssets, 'r')) {
+  parent: targetAutomation
+  dependsOn: [
+    automationAccount
+    runtimeEnvironment
+  ]
   name: automationRunbookName
   location: location
   properties: {
@@ -120,12 +133,15 @@ resource runbook 'Microsoft.Automation/automationAccounts/runbooks@2024-10-23' =
     logProgress: true
     logVerbose: true
     runbookType: 'PowerShell'
-    runtimeEnvironment: runtimeEnvironment.name
+    runtimeEnvironment: automationRuntimeEnvironmentName
   }
 }
 
-resource schedule 'Microsoft.Automation/automationAccounts/schedules@2024-10-23' = {
-  parent: automationAccount
+resource schedule 'Microsoft.Automation/automationAccounts/schedules@2024-10-23' = if (!contains(existingAssets, 's')) {
+  parent: targetAutomation
+  dependsOn: [
+    automationAccount
+  ]
   name: automationScheduleName
   properties: {
     description: 'Runs the device cleanup runbook on its recurring schedule.'
@@ -136,7 +152,7 @@ resource schedule 'Microsoft.Automation/automationAccounts/schedules@2024-10-23'
   }
 }
 
-resource notificationWorkflow 'Microsoft.Logic/workflows@2019-05-01' = if (logicAppNotificationsEnabled) {
+resource notificationWorkflow 'Microsoft.Logic/workflows@2019-05-01' = if (logicAppNotificationsEnabled && !contains(existingAssets, 'w')) {
   name: logicAppNotificationWorkflowName
   location: location
   tags: tags
@@ -260,11 +276,11 @@ resource notificationWorkflow 'Microsoft.Logic/workflows@2019-05-01' = if (logic
   }
 }
 
-output AUTOMATION_ACCOUNT_NAME string = automationAccount.name
-output AUTOMATION_ACCOUNT_PRINCIPAL_ID string = automationAccount.identity.principalId
-output AUTOMATION_RUNBOOK_NAME string = runbook.name
-output AUTOMATION_RUNTIME_ENVIRONMENT_NAME string = runtimeEnvironment.name
+output AUTOMATION_ACCOUNT_NAME string = automationAccountName
+output AUTOMATION_ACCOUNT_PRINCIPAL_ID string = contains(existingAssets, 'a') ? targetAutomation.identity.principalId : automationAccount!.identity.principalId
+output AUTOMATION_RUNBOOK_NAME string = automationRunbookName
+output AUTOMATION_RUNTIME_ENVIRONMENT_NAME string = automationRuntimeEnvironmentName
 output AUTOMATION_SCHEDULE_NAME string = automationScheduleName
-output DEVICE_ARCHIVE_KEY_VAULT_NAME string = keyVault.name
+output DEVICE_ARCHIVE_KEY_VAULT_NAME string = keyVaultName
 output DEVICE_SECRET_PREFIX string = secretNamePrefix
-output LOGIC_APP_NOTIFICATION_WORKFLOW_NAME string = logicAppNotificationsEnabled ? notificationWorkflow.name : ''
+output LOGIC_APP_NOTIFICATION_WORKFLOW_NAME string = logicAppNotificationsEnabled ? logicAppNotificationWorkflowName : ''

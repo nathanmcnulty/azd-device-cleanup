@@ -1,6 +1,7 @@
 Describe 'Offline preprovision and postprovision hooks' {
   BeforeAll {
     $repo = Split-Path $PSScriptRoot -Parent
+    . (Join-Path $repo 'scripts/PermissionRequirements.ps1')
     . (Join-Path $repo 'scripts/DeploymentIntent.ps1')
     $environmentKeys = @('AZURE_ENV_NAME', 'AZURE_LOCATION', 'AZURE_SUBSCRIPTION_ID', 'AZURE_TENANT_ID', 'AZURE_PRINCIPAL_ID', 'DEVICE_CLEANUP_APPROVED_PLAN', 'DEVICE_CLEANUP_DEPLOYMENT_NAME') +
       @($DeviceCleanupSettings.Values | ForEach-Object { $_; "DEVICE_CLEANUP_SET_$_" })
@@ -29,7 +30,9 @@ Describe 'Offline preprovision and postprovision hooks' {
         'group list' {
           if ($fixture.existing) { ,@($fixture.resources[$target.resourceGroupId]) } else { ,@() }
         }
-        'resource list' { ,@($fixture.resources[$target.automationAccountId]) }
+        'resource list' {
+          ,@($fixture.resources.Values | Where-Object { $_.type })
+        }
         'group exists' { $false }
         'lock list' {
           if ($arguments -contains '--resource-group') {
@@ -40,18 +43,27 @@ Describe 'Offline preprovision and postprovision hooks' {
         'ad signed-in-user' { @{ id = $adminId } }
         'ad sp' {
           if ($arguments -contains $managedId) { @{ id = $managedId; type = 'ManagedIdentity' } }
-          elseif ($arguments -contains '00000003-0000-0000-c000-000000000000') {
-            $names = @('Device.Read.All','Device.ReadWrite.All','Group.Read.All','GroupMember.Read.All','DeviceLocalCredential.Read.All','BitlockerKey.Read.All','ThreatHunting.Read.All')
-            @{ id = '00000000-0000-0000-0000-000000000006'; appId = '00000003-0000-0000-c000-000000000000'
-               appRoles = @($names | ForEach-Object { @{ id = [guid]::NewGuid().ToString(); value = $_; allowedMemberTypes = @('Application') } }) }
-          } else { throw 'Unexpected service principal lookup.' }
+          else {
+            $fixture.servicePrincipals[$arguments[4]]
+          }
         }
         'account get-access-token' { return 'offline-test-placeholder' }
         'role assignment' {
-          if ($arguments[2] -eq 'list') { return }
-          if ($arguments[2] -ne 'create' -or $arguments -notcontains $target.vaultId) { throw 'Unexpected role assignment.' }
-          $fixture.writes.Add('vault-role')
-          return
+          $principal = $arguments[$arguments.IndexOf('--assignee-object-id') + 1]
+          $roleId = $arguments[$arguments.IndexOf('--role') + 1]
+          $key = "$principal/$roleId"
+          if ($arguments[2] -eq 'list') {
+            if ($fixture.vaultRoles[$key]) { ,@($fixture.vaultRoles[$key]) } else { ,@() }
+          }
+          else {
+            if ($arguments[2] -ne 'create' -or $arguments -notcontains $target.vaultId) { throw 'Unexpected role assignment.' }
+            $fixture.writes.Add('vault-role')
+            $fixture.vaultRoles[$key] = @{
+              scope = $target.vaultId; principalId = $principal
+              roleDefinitionId = "/subscriptions/$($env:AZURE_SUBSCRIPTION_ID)/providers/Microsoft.Authorization/roleDefinitions/$roleId"
+            }
+            $fixture.vaultRoles[$key]
+          }
         }
         'rest --method' {
           $method = $arguments[2]
@@ -61,12 +73,29 @@ Describe 'Offline preprovision and postprovision hooks' {
             @{ value = 'offline-callback-placeholder' }
           }
           elseif ($method -ne 'get') { throw 'Unexpected Azure CLI mutation.' }
-          elseif ($url -like 'https://graph.microsoft.com/*') { @{ value = @() } }
-          elseif ($url -like '*/jobSchedules?*') {
+          elseif ($url -like 'https://graph.microsoft.com/*') {
+            $uri = [uri] $url
+            if ($uri.AbsolutePath -eq '/v1.0/groups') {
+              $displayName = [uri]::UnescapeDataString($uri.Query) -replace '\?\$filter=displayName eq ''(.*?)''&.*$', '$1'
+              @{ value = @($fixture.groups.Values | Where-Object displayName -EQ $displayName) }
+            }
+            else { $fixture.groups[$uri.AbsolutePath.Split('/')[-1]] }
+          }
+          elseif ($url -match '/jobSchedules\?') {
             $fixture.linkReads++
-            if ($fixture.competing -and $fixture.linkReads -ge 3) {
-              @{ value = @(@{ id = "$($target.automationAccountId)/jobSchedules/00000000-0000-0000-0000-000000000045"; properties = @{ runbook = @{ name = $target.runbook }; schedule = @{ name = $target.schedule }; parameters = @{} } }) }
-            } elseif ($fixture.link) { @{ value = @($fixture.link) } } else { @{ value = @() } }
+            $links = @($fixture.link | Where-Object { $_ })
+            if ($fixture.competing -and $fixture.linkReads -ge $fixture.competing) {
+              $links += @{ id = "$($target.automationAccountId)/jobSchedules/00000000-0000-0000-0000-000000000046"; properties = @{ runbook = @{ name = $target.runbook }; schedule = @{ name = $target.schedule }; parameters = @{} } }
+            }
+            if ($fixture.paginate -and $url -notlike '*skiptoken*') {
+              @{ value = @(); nextLink = "$url&skiptoken=next" }
+            }
+            else { @{ value = $links } }
+          }
+          elseif ($url -like '*/jobSchedules/*') { $fixture.link }
+          elseif ($url -match '/(runtimeEnvironments|runbooks|schedules)\?') {
+            $collection = ([uri] $url).AbsolutePath
+            @{ value = @($fixture.resources.Values | Where-Object { $_.id.StartsWith("$collection/") }) }
           }
           else {
             $id = ([uri] $url).AbsolutePath
@@ -88,29 +117,57 @@ Describe 'Offline preprovision and postprovision hooks' {
       param($Id, $Properties)
       return @{
         id = $Id; location = 'eastus'; properties = $Properties
-        tags = @{ 'azd-env-name' = $env:AZURE_ENV_NAME; purpose = 'device-cleanup'; 'device-cleanup-plan' = $env:DEVICE_CLEANUP_APPROVED_PLAN.Split(':')[0]; 'device-cleanup-deployment' = $env:DEVICE_CLEANUP_DEPLOYMENT_NAME }
+        tags = @{ 'azd-env-name' = $env:AZURE_ENV_NAME; purpose = 'device-cleanup'; 'device-cleanup-inert-install' = '1'; 'device-cleanup-deployment' = $env:DEVICE_CLEANUP_DEPLOYMENT_NAME }
       }
+    }
+
+    function Approve-OfflinePreview {
+      param($Fixture)
+      $parameters = Read-DeviceCleanupParameters
+      $selected = Get-DeviceCleanupContext
+      $requested = Resolve-DeviceCleanupParameters $parameters.definitions $parameters.configured ([Environment]::GetEnvironmentVariables())
+      $inventory = Get-DeviceCleanupInventory $selected $requested.values
+      $review = Get-DeviceCleanupReview $selected $requested $inventory
+      $env:DEVICE_CLEANUP_APPROVED_PLAN = $review.plan.reviewReference
+      $Fixture.arm.outputs.DEVICE_CLEANUP_REVIEWED_PLAN.value = $review.plan.reviewReference
+      $previewLine = & (Join-Path $repo 'scripts/preprovision.ps1') -WarningAction SilentlyContinue
+      return ($previewLine -replace '^DEVICE_CLEANUP_PREVIEW ', '') | ConvertFrom-Json
+    }
+
+    function Invoke-OfflinePost {
+      $fixture.existing = $true
+      & (Join-Path $repo 'scripts/postprovision.ps1')
     }
   }
 
   BeforeEach {
     $env:DEVICE_CLEANUP_APPROVED_PLAN = $null
-    $global:DeviceCleanupOfflineHookFixture = @{ writes = [Collections.Generic.List[string]]::new(); lock = $false; linkReads = 0; resources = @{} }
+    $global:DeviceCleanupOfflineHookFixture = @{
+      writes = [Collections.Generic.List[string]]::new(); lock = $false; linkReads = 0; resources = @{}
+      groups = @{}; vaultRoles = @{}; assignments = [Collections.Generic.List[object]]::new(); servicePrincipals = @{}
+    }
     $fixture = $global:DeviceCleanupOfflineHookFixture
     $files = Read-DeviceCleanupParameters
     $intent = Resolve-DeviceCleanupParameters $files.definitions $files.configured ([Environment]::GetEnvironmentVariables())
     $context = Get-DeviceCleanupContext
     $target = Get-DeviceCleanupTarget $context $intent.values
     $fixture.target = $target
-    $groups = Get-DeviceCleanupGroups $intent.values
-    $plan = Get-DeviceCleanupPlan $context $intent $target $groups
-    $env:DEVICE_CLEANUP_APPROVED_PLAN = $plan.approval
+    $graphApp = '00000003-0000-0000-c000-000000000000'
+    $defenderApp = 'fc780465-2017-40d4-a0c5-307022471b92'
+    $graphNames = @('Device.Read.All','Device.ReadWrite.All','Group.Read.All','GroupMember.Read.All','DeviceLocalCredential.Read.All','BitlockerKey.Read.All','ThreatHunting.Read.All','DeviceManagementManagedDevices.Read.All')
+    foreach ($app in @($graphApp, $defenderApp)) {
+      $names = if ($app -eq $graphApp) { $graphNames } else { @('Machine.Read.All') }
+      $fixture.servicePrincipals[$app] = @{
+        id = [guid]::NewGuid().ToString(); appId = $app
+        appRoles = @($names | ForEach-Object { @{ id = [guid]::NewGuid().ToString(); value = $_; isEnabled = $true; allowedMemberTypes = @('Application') } })
+      }
+    }
     $outputs = @{
       AZURE_SUBSCRIPTION_ID = @{ value = $context.subscriptionId }
       AZURE_TENANT_ID = @{ value = $context.tenantId }
       DEVICE_CLEANUP_PROVISIONING_PRINCIPAL_ID = @{ value = $context.principalId }
       DEVICE_CLEANUP_DEPLOYMENT_NAME = @{ value = $env:DEVICE_CLEANUP_DEPLOYMENT_NAME }
-      DEVICE_CLEANUP_REVIEWED_PLAN = @{ value = $plan.fingerprint }
+      DEVICE_CLEANUP_REVIEWED_PLAN = @{ value = '' }
       DEVICE_CLEANUP_ARM_SCOPE_MATCHED = @{ value = $true }
       AUTOMATION_ACCOUNT_PRINCIPAL_ID = @{ value = $managedId }
       CLEANUP_SCHEDULE_START_TIME = @{ value = [datetimeoffset]::UtcNow.AddMinutes(15).ToString('o') }
@@ -132,13 +189,18 @@ Describe 'Offline preprovision and postprovision hooks' {
     $fixture.resources[$target.resourceGroupId].name = $target.resourceGroup
     $fixture.resources[$target.automationAccountId] = New-OfflineResource $target.automationAccountId
     $fixture.resources[$target.automationAccountId].name = $target.automationAccount
+    $fixture.resources[$target.automationAccountId].type = 'Microsoft.Automation/automationAccounts'
     $fixture.resources[$target.automationAccountId].identity = @{ type = 'SystemAssigned'; tenantId = $context.tenantId; principalId = $managedId }
     $fixture.resources[$target.vaultId] = New-OfflineResource $target.vaultId @{ tenantId = $context.tenantId; enableRbacAuthorization = $true; enablePurgeProtection = $true; softDeleteRetentionInDays = 90 }
+    $fixture.resources[$target.vaultId].name = $target.vault
+    $fixture.resources[$target.vaultId].type = 'Microsoft.KeyVault/vaults'
     $fixture.resources[$target.workflowId] = New-OfflineResource $target.workflowId
+    $fixture.resources[$target.workflowId].name = $target.workflow
+    $fixture.resources[$target.workflowId].type = 'Microsoft.Logic/workflows'
     $fixture.resources[$target.workflowId].state = 'Enabled'
     $fixture.resources[$target.workflowId].forward = $false
     $fixture.resources[$target.runtimeId] = New-OfflineResource $target.runtimeId @{ runtime = @{ language = 'PowerShell'; version = '7.6' } }
-    $fixture.resources[$target.runbookId] = New-OfflineResource $target.runbookId @{ state = 'New'; runtimeEnvironment = $target.runtime }
+    $fixture.resources[$target.runbookId] = New-OfflineResource $target.runbookId @{ state = 'New'; runbookType = 'PowerShell'; runtimeEnvironment = $target.runtime }
     $fixture.resources[$target.scheduleId] = New-OfflineResource $target.scheduleId @{
       startTime = $outputs.CLEANUP_SCHEDULE_START_TIME.value; nextRun = $outputs.CLEANUP_SCHEDULE_START_TIME.value
       isEnabled = $true; frequency = 'Day'; interval = 1; timeZone = 'UTC'
@@ -146,7 +208,8 @@ Describe 'Offline preprovision and postprovision hooks' {
 
     Mock Invoke-RestMethod {
       $fixture = $global:DeviceCleanupOfflineHookFixture
-      if ($Method -eq 'GET' -and $Uri -like '*appRoleAssignments') { return @{ value = @() } }
+      if ($Method -eq 'GET' -and $Uri -like '*servicePrincipalType') { return @{ id = $managedId; servicePrincipalType = 'ManagedIdentity' } }
+      if ($Method -eq 'GET' -and $Uri -like '*appRoleAssignments') { return @{ value = @($fixture.assignments.ToArray()) } }
       if ($Method -eq 'PUT' -and $Uri -like '*/locks/*') {
         $fixture.writes.Add('lock')
         if ($fixture.failLock) { throw 'offline lock write failure' }
@@ -157,10 +220,17 @@ Describe 'Offline preprovision and postprovision hooks' {
         $fixture.writes.Add('group')
         $group = $Body | ConvertFrom-Json -AsHashtable
         $group.id = [guid]::NewGuid().ToString()
-        $group.groupTypes = @()
+        if (-not $group.groupTypes) { $group.groupTypes = @() }
+        $fixture.groups[$group.id] = $group
         return $group
       }
-      if ($Method -eq 'POST' -and $Uri -like '*appRoleAssignments') { $fixture.writes.Add('app-role'); return }
+      if ($Method -eq 'POST' -and $Uri -like '*appRoleAssignments') {
+        if ($fixture.failGrant -and $fixture.assignments.Count -ge $fixture.failGrant) { throw 'Synthetic failed grant' }
+        $assignment = $Body | ConvertFrom-Json -AsHashtable
+        $fixture.assignments.Add($assignment)
+        $fixture.writes.Add('app-role')
+        return $assignment
+      }
       throw 'Unexpected mocked REST request.'
     }
     Mock Invoke-WebRequest {
@@ -169,17 +239,19 @@ Describe 'Offline preprovision and postprovision hooks' {
       $path = ([uri] $Uri).AbsolutePath
       if ($Method -eq 'PUT' -and $path -eq "$($target.runbookId)/draft/content") {
         $fixture.writes.Add('draft')
-        $fixture.content = $Body
+        $fixture.draft = $Body
       } elseif ($Method -eq 'POST' -and $path -eq "$($target.runbookId)/publish") {
         $fixture.writes.Add('publish')
         $fixture.resources[$target.runbookId].properties.state = 'Published'
+        $fixture.content = $fixture.draft
       } elseif ($Method -eq 'PUT' -and $path -like '*/jobSchedules/*') {
         $fixture.writes.Add('link')
         $parameters = ($Body | ConvertFrom-Json -AsHashtable).properties
         if ($fixture.failLink) { throw 'offline ambiguous link result' }
         $fixture.link = @{ id = $path; properties = $parameters }
+        if ($fixture.lostResponse) { throw 'Synthetic transport loss after acceptance' }
       } elseif (($path -eq "$($target.runbookId)/draft/content" -or $path -eq "$($target.runbookId)/content") -and -not $Method) {
-        return @{ StatusCode = 200; Content = $fixture.content }
+        return @{ StatusCode = 200; Content = $(if ($path -like '*/draft/content') { $fixture.draft } else { $fixture.content }) }
       } else { throw 'Unexpected mocked Automation request.' }
       return @{ StatusCode = 200 }
     }
@@ -190,74 +262,181 @@ Describe 'Offline preprovision and postprovision hooks' {
     foreach ($key in $savedEnvironment.Keys) { Set-Item "Env:$key" -Value $savedEnvironment[$key] }
   }
 
-  It 'applies the reviewed fresh plan and emits the exact readback ID, caps and exclusion' {
-    $preview = & (Join-Path $repo 'scripts/preprovision.ps1')
-    $preview | Should -Match $env:DEVICE_CLEANUP_APPROVED_PLAN
-    $applied = & (Join-Path $repo 'scripts/postprovision.ps1')
-    $record = ($applied -replace '^DEVICE_CLEANUP_APPLIED ', '') | ConvertFrom-Json
-    $record.scheduleLink.id | Should -Be $fixture.link.id
-    $record.scheduleLink.DisableEnabled | Should -BeExactly 'false'
-    $record.scheduleLink.MaxDisableCount | Should -BeExactly '20'
-    $record.scheduleLink.ExcludedDeviceGroupId | Should -Be $fixture.link.properties.parameters.ExcludedDeviceGroupId
+
+  It 'runs fresh hooks with stale outputs and pins inert actions, the caps and the exact exclusion' {
+    $env:DEVICE_DISABLE_ENABLED = 'true'
+    $env:DEVICE_DELETE_ENABLED = 'true'
+    $env:INTUNE_CHECKIN_ATTRIBUTE_NUMBER = '14'
+    $preview = Approve-OfflinePreview $fixture
+    $preview.mode | Should -Be 'fresh'
+    $preview.effective.DisableEnabled | Should -Be 'false'
+    $preview.effective.IntuneCheckInAttributeNumber | Should -Be '0'
+    Invoke-OfflinePost | Should -Match 'Verified schedule link'
+    $fixture.link.id | Should -Be $preview.scheduleLinkId
+    $fixture.link.properties.parameters.MaxDisableCount | Should -Be '20'
+    $fixture.link.properties.parameters.ExcludedDeviceGroupId | Should -BeIn $fixture.groups.Keys
     $fixture.link.properties.parameters.Contains('DisableBatchOverrideCount') | Should -BeFalse
-    $fixture.writes | Should -Contain 'link'
+    $fixture.writes[-1] | Should -Be 'link'
+    $fixture.writes | Should -Contain 'lock'
+    $fixture.writes | Should -Contain 'publish'
   }
 
-  It 'blocks <Fault> drift before any mutation' -ForEach @(
-    @{ Fault = 'scope'; Message = '*ARM rejected the approved scope*' }
-    @{ Fault = 'setting'; Message = '*DEVICE_DISABLE_ENABLED*' }
-    @{ Fault = 'account'; Message = '*ownership*' }
-    @{ Fault = 'vault'; Message = '*ARM resource ID differs*' }
-    @{ Fault = 'workflow'; Message = '*notification workflow*' }
-    @{ Fault = 'identity'; Message = '*Automation managed identity differs*' }
-    @{ Fault = 'partial'; Message = '*expected fresh state*' }
-  ) {
-    switch ($Fault) {
-      scope { $fixture.arm.outputs.DEVICE_CLEANUP_ARM_SCOPE_MATCHED.value = $false }
-      setting { $fixture.arm.outputs.DEVICE_DISABLE_ENABLED.value = 'true' }
-      account { $fixture.resources[$target.automationAccountId].tags.'device-cleanup-deployment' = 'competing' }
-      vault { $fixture.resources[$target.vaultId].id = "$($target.vaultId)-other" }
-      workflow { $fixture.resources[$target.workflowId].forward = $true }
-      identity { $fixture.resources[$target.automationAccountId].identity.principalId = $context.principalId }
-      partial { $fixture.resources[$target.runbookId].properties.state = 'Published' }
-    }
-    { & (Join-Path $repo 'scripts/postprovision.ps1') } | Should -Throw $Message
+  It 'fails a fresh typed active request and an unbound write request in the entry script' {
+    $env:DEVICE_CLEANUP_SET_DEVICE_DISABLE_ENABLED = 'true'
+    { & (Join-Path $repo 'scripts/preprovision.ps1') } | Should -Throw '*Unbound setting*'
+    Remove-Item Env:DEVICE_CLEANUP_SET_DEVICE_DISABLE_ENABLED
+    $testRoot = Join-Path $TestDrive 'active'
+    New-Item -ItemType Directory $testRoot | Out-Null
+    foreach ($folder in @('scripts', 'infra', 'runbooks')) { Copy-Item -Recurse (Join-Path $repo $folder) $testRoot }
+    $path = Join-Path $testRoot 'infra/main.parameters.json'
+    $json = Get-Content $path -Raw | ConvertFrom-Json -AsHashtable
+    $json.parameters.disableEnabled.value = $true
+    $json | ConvertTo-Json -Depth 12 | Set-Content $path
+    { & (Join-Path $testRoot 'scripts/preprovision.ps1') } | Should -Throw "*writes requested in 'disableEnabled'*"
     $fixture.writes.Count | Should -Be 0
   }
 
-  It 'stops before ARM on an existing target with or without an exact link' -ForEach @(@{ HasLink = $true }, @{ HasLink = $false }) {
+  It 'runs a paginated legacy rerun with pins, published omissions, cadence and conditional assignment parity' {
+    $null = Approve-OfflinePreview $fixture
+    $null = Invoke-OfflinePost
+    $fixture.resources[$target.resourceGroupId].tags.Remove('device-cleanup-inert-install')
+    $fixture.paginate = $true
+    $fixture.link.id = "$($target.automationAccountId)/jobSchedules/00000000-0000-0000-0000-000000000045"
+    $fixture.link.properties.parameters = @{ DisableEnabled = 'true'; MaxDisableCount = '3'; DefenderCheckInAttributeNumber = '15' }
+    $fixture.link.properties.runOn = 'legacy-worker'
+    $fixture.content = $fixture.content.Replace("[string] `$IntuneCheckInAttributeNumber = '0'", "[string] `$IntuneCheckInAttributeNumber = '14'").Replace("[string] `$AdvancedHuntingEnabled = 'true'", "[string] `$AdvancedHuntingEnabled = 'false'")
+    $dynamicName = "$($target.environment) - Intune stale devices"
+    $dynamicRule = 'device.extensionAttribute14 -startsWith "Stale|"'
+    $dynamicId = '00000000-0000-0000-0000-000000000054'
+    $fixture.groups[$dynamicId] = @{
+      id = $dynamicId; displayName = $dynamicName; groupTypes = @('DynamicMembership'); securityEnabled = $true; mailEnabled = $false
+      membershipRule = $dynamicRule; membershipRuleProcessingState = 'On'
+      description = "Managed by azd-device-cleanup environment '$($target.environment)'. Default purpose: devices whose Intune-derived extension attribute is stale. Membership rule: $dynamicRule"
+    }
+    $fixture.resources[$target.scheduleId].properties.interval = 2
+    $fixture.resources[$target.scheduleId].properties.isEnabled = $false
+    $fixture.writes.Clear()
+    $before = $fixture.link | ConvertTo-Json -Depth 8
+    $preview = Approve-OfflinePreview $fixture
+    $preview.mode | Should -Be 'linked'
+    $preview.worker | Should -Be 'legacy-worker'
+    $preview.effective.DisableEnabled | Should -Be 'true'
+    $preview.effective.MaxDisableCount | Should -Be '3'
+    $preview.effective.IntuneCheckInAttributeNumber | Should -Be '14'
+    $preview.effectiveSources.IntuneCheckInAttributeNumber | Should -Be 'published-default'
+    $preview.omittedParameters | Should -Contain 'ExcludedDeviceGroupId'
+    $preview.graphPermissions | Should -Contain 'DeviceManagementManagedDevices.Read.All'
+    $preview.graphPermissions | Should -Not -Contain 'ThreatHunting.Read.All'
+    $preview.defenderPermissions | Should -Contain 'Machine.Read.All'
+    $preview.cadence.enabled | Should -BeFalse
+    $preview.cadence.interval | Should -Be 2
+    $preview.groups.intune.id | Should -Be $dynamicId
+    $null = Invoke-OfflinePost
+    ($fixture.link | ConvertTo-Json -Depth 8) | Should -BeExactly $before
+    @($fixture.writes | Where-Object { $_ -eq 'app-role' }).Count | Should -Be 2
+    $fixture.writes | Should -Not -Contain 'link'
+    $fixture.writes | Should -Not -Contain 'publish'
+    $fixture.writes | Should -Not -Contain 'group'
+  }
+
+  It 'resumes partial grant failure without repeating successful assignments or groups' {
+    $null = Approve-OfflinePreview $fixture
+    $fixture.failGrant = 2
+    { Invoke-OfflinePost } | Should -Throw '*could not verify or complete*'
+    $fixture.assignments.Count | Should -Be 2
+    $fixture.groups.Count | Should -Be 2
+    $fixture.link | Should -BeNullOrEmpty
+    $fixture.failGrant = 0
+    $preview = Approve-OfflinePreview $fixture
+    $preview.mode | Should -Be 'partial'
+    $null = Invoke-OfflinePost
+    $fixture.assignments.Count | Should -Be 7
+    @($fixture.writes | Where-Object { $_ -eq 'group' }).Count | Should -Be 2
+    @($fixture.writes | Where-Object { $_ -eq 'vault-role' }).Count | Should -Be 2
+    $fixture.link.id | Should -Be $preview.scheduleLinkId
+  }
+
+  It 'checks the same exact link after an accepted PUT loses its response' {
+    $preview = Approve-OfflinePreview $fixture
+    $fixture.lostResponse = $true
+    Invoke-OfflinePost | Should -Match 'Verified schedule link'
+    $fixture.link.id | Should -Be $preview.scheduleLinkId
+    @($fixture.writes | Where-Object { $_ -eq 'link' }).Count | Should -Be 1
+  }
+
+  It 'finishes an inert ARM partial missing the runtime, runbook and schedule' {
     $fixture.existing = $true
-    if ($HasLink) {
-      $fixture.link = @{
-        id = "$($target.automationAccountId)/jobSchedules/00000000-0000-0000-0000-000000000045"
-        properties = @{
-          runbook = @{ name = $target.runbook }
-          schedule = @{ name = $target.schedule }
-          parameters = @{ DisableEnabled = 'true'; MaxDisableCount = '3'; ExcludedDeviceGroupId = 'ec566a08-466a-4288-922b-fd6a4bffc486' }
-        }
-      }
+    $missing = @{}
+    foreach ($id in @($target.runtimeId, $target.runbookId, $target.scheduleId)) {
+      $missing[$id] = $fixture.resources[$id]
+      $fixture.resources.Remove($id)
     }
-    { & (Join-Path $repo 'scripts/preprovision.ps1') } | Should -Throw '*Existing or partial deployment*'
+    $builtIn = "$($target.automationAccountId)/runtimeEnvironments/PowerShell72"
+    $fixture.resources[$builtIn] = @{ id = $builtIn }
+    $preview = Approve-OfflinePreview $fixture
+    $preview.mode | Should -Be 'partial'
+    $preview.existingAssets | Should -Be 'gavw'
+    foreach ($id in $missing.Keys) { $fixture.resources[$id] = $missing[$id] }
+    Invoke-OfflinePost | Should -Match 'Verified schedule link'
+    $fixture.link.id | Should -Be $preview.scheduleLinkId
+  }
+
+  It 'rejects a scheduled batch override before ARM' {
+    $null = Approve-OfflinePreview $fixture
+    $null = Invoke-OfflinePost
+    $fixture.link.properties.parameters.DisableBatchOverrideCount = ''
+    $fixture.writes.Clear()
+    { & (Join-Path $repo 'scripts/preprovision.ps1') } | Should -Throw '*one-off DisableBatchOverrideCount*'
     $fixture.writes.Count | Should -Be 0
-    if ($HasLink) { $fixture.link.properties.parameters.MaxDisableCount | Should -Be '3' }
   }
 
-  It 'stops after lock failure before group, permission or runbook changes' {
-    $fixture.failLock = $true
-    { & (Join-Path $repo 'scripts/postprovision.ps1') } | Should -Throw '*lock write failure*'
-    ($fixture.writes -join ',') | Should -Be 'lock'
+  It 'blocks a changed published default between preview and postprovision' {
+    $null = Approve-OfflinePreview $fixture
+    $null = Invoke-OfflinePost
+    $null = Approve-OfflinePreview $fixture
+    $fixture.writes.Clear()
+    $fixture.content = $fixture.content.Replace("[string] `$MaxDisableCount = '20'", "[string] `$MaxDisableCount = '12'")
+    { Invoke-OfflinePost } | Should -Throw '*published version or effective intent changed*'
+    $fixture.writes.Count | Should -Be 0
   }
 
-  It 'leaves a competing link untouched and performs no write to runbook content' {
-    $fixture.competing = $true
-    { & (Join-Path $repo 'scripts/postprovision.ps1') } | Should -Throw '*link already exists or appeared*'
+  It 'detects a competing association after an accepted PUT with a lost response' {
+    $null = Approve-OfflinePreview $fixture
+    $fixture.lostResponse = $true
+    # Two inventories and three guard reads precede the post-PUT collection.
+    $fixture.competing = 6
+    { Invoke-OfflinePost } | Should -Throw '*competing Automation links*'
+    @($fixture.writes | Where-Object { $_ -eq 'link' }).Count | Should -Be 1
+    $fixture.link | Should -Not -BeNullOrEmpty
+  }
+
+  It 'requires separately authorized recovery for a missing legacy link' {
+    $fixture.existing = $true
+    $fixture.resources[$target.resourceGroupId].tags.Remove('device-cleanup-inert-install')
+    { & (Join-Path $repo 'scripts/preprovision.ps1') } | Should -Throw '*separate authorization*'
+    $fixture.writes.Count | Should -Be 0
+  }
+
+  It 'blocks live ARM output drift before a mutation' {
+    $null = Approve-OfflinePreview $fixture
+    $fixture.arm.outputs.DEVICE_DISABLE_ENABLED.value = 'true'
+    { Invoke-OfflinePost } | Should -Throw '*DEVICE_DISABLE_ENABLED*'
+    $fixture.writes.Count | Should -Be 0
+  }
+
+  It 'leaves a competing link in place and stops before writing a draft' {
+    $null = Approve-OfflinePreview $fixture
+    $fixture.competing = 3
+    $fixture.link = $null
+    { Invoke-OfflinePost } | Should -Throw '*Automation*'
     $fixture.writes | Should -Not -Contain 'draft'
     $fixture.writes | Should -Not -Contain 'link'
   }
 
-  It 'stops on an ambiguous create result without retrying or removing links' {
+  It 'stops on an unresolved create with one deterministic PUT' {
+    $null = Approve-OfflinePreview $fixture
     $fixture.failLink = $true
-    { & (Join-Path $repo 'scripts/postprovision.ps1') } | Should -Throw '*Automation could not confirm*'
+    { Invoke-OfflinePost } | Should -Throw '*exactly the new schedule link*'
     @($fixture.writes | Where-Object { $_ -eq 'link' }).Count | Should -Be 1
   }
 }

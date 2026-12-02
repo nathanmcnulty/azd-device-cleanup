@@ -18,7 +18,7 @@ The supported administrator path is:
 azd init -t nathanmcnulty/azd-device-cleanup && azd up
 ```
 
-The provisioning hooks stop on an existing or partially provisioned target. Use the [maintenance procedure](configuration.md#existing-deployments) for schedule changes, activation, and recovery. Changes to scheduling do not restore devices disabled by an earlier run.
+The provisioning hooks preserve a verified existing link and can retry an evidenced inert partial installation. Use [controlled schedule maintenance](configuration.md#controlled-schedule-maintenance) for activation, deactivation, setting changes, and active-link restoration. Changes to scheduling do not restore devices disabled by an earlier run.
 
 ## Logic App notifications and reporting
 

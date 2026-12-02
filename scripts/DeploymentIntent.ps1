@@ -47,7 +47,7 @@ $DeviceCleanupOutputs = [ordered]@{
 foreach ($name in $DeviceCleanupSettings.Keys) { $DeviceCleanupOutputs[$name] = $DeviceCleanupSettings[$name] }
 
 $DeviceCleanupObjectIdPattern = '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
-$DeviceCleanupMigration = 'Existing or partial deployment. Keep the existing schedule link intact. Follow docs/configuration.md#existing-deployments for a separately authorized migration or recovery.'
+$DeviceCleanupMigration = 'Inspect the exact resources and retained schedule evidence. Follow docs/configuration.md#existing-deployments for controlled maintenance or link recovery.'
 
 function Get-DeviceCleanupHash {
   param([string] $Text)
@@ -76,13 +76,18 @@ function Resolve-DeviceCleanupParameters {
   param($Definitions, $Configured, $EnvironmentValues)
 
   if ($Configured -isnot [System.Collections.IDictionary]) { throw 'Expected a parameter map in infra/main.parameters.json.' }
+  foreach ($name in $DeviceCleanupSettings.Keys) {
+    $unbound = "DEVICE_CLEANUP_SET_$($DeviceCleanupSettings[$name])"
+    if ($EnvironmentValues.Contains($unbound)) {
+      throw "Unbound setting '$unbound'. Remove it and use the typed parameters and controlled maintenance procedure."
+    }
+  }
   $mappings = @{
     environmentName = 'AZURE_ENV_NAME'
     location = 'AZURE_LOCATION'
     reviewedPlan = 'DEVICE_CLEANUP_APPROVED_PLAN'
     provisioningPrincipalId = 'AZURE_PRINCIPAL_ID'
   }
-  foreach ($name in $DeviceCleanupSettings.Keys) { $mappings[$name] = "DEVICE_CLEANUP_SET_$($DeviceCleanupSettings[$name])" }
 
   foreach ($name in $Configured.Keys) {
     if ($name -cnotin $Definitions.Keys) { throw "Unknown or incorrectly cased ARM parameter '$name'." }
@@ -107,8 +112,6 @@ function Resolve-DeviceCleanupParameters {
       $key = $mappings[$name]
       if ($EnvironmentValues.Contains($key)) {
         $value = $EnvironmentValues[$key]
-        if ($definition.type -eq 'bool' -and $value -cmatch '^(true|false)$') { $value = [bool]::Parse($value) }
-        if ($definition.type -eq 'int' -and $value -match '^(?:[0-9]|1[0-5])$') { $value = [int] $value }
         $source = 'explicit-environment'
       }
     }
@@ -152,6 +155,9 @@ function Resolve-DeviceCleanupParameters {
   if ($sources.cleanupScheduleStartTime -eq 'parameter-file' -and $values.cleanupScheduleStartTime -cnotmatch '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$') {
     throw 'Use a UTC timestamp for cleanupScheduleStartTime.'
   }
+  if ($values.deviceDeleteAfterDays -le $values.deviceDisableAfterDays) {
+    throw 'deviceDeleteAfterDays must exceed deviceDisableAfterDays.'
+  }
   return @{ values = $values; sources = $sources }
 }
 
@@ -192,13 +198,13 @@ function Get-DeviceCleanupContext {
 }
 
 function Get-DeviceCleanupTarget {
-  param($Context, $Values)
+  param($Context, $Values, $Names = @{})
 
   $token = Get-DeviceCleanupNameToken $Context.subscriptionId $Values.environmentName $Values.location
   $group = if ($Values.resourceGroupName) { $Values.resourceGroupName } else { "rg-$($Values.environmentName)" }
-  $account = if ($Values.automationAccountName) { $Values.automationAccountName } else { "aa-$($token.Substring(0, 20))" }
-  $vault = if ($Values.keyVaultName) { $Values.keyVaultName } else { "kv-$($token.Substring(0, 21))" }
-  $workflow = if ($Values.logicAppNotificationWorkflowName) { $Values.logicAppNotificationWorkflowName } else { "la-$($token.Substring(0, 20))-cleanup" }
+  $account = if ($Names.account) { $Names.account } elseif ($Values.automationAccountName) { $Values.automationAccountName } else { "aa-$($token.Substring(0, 20))" }
+  $vault = if ($Names.vault) { $Names.vault } elseif ($Values.keyVaultName) { $Values.keyVaultName } else { "kv-$($token.Substring(0, 21))" }
+  $workflow = if ($Names.workflow) { $Names.workflow } elseif ($Values.logicAppNotificationWorkflowName) { $Values.logicAppNotificationWorkflowName } else { "la-$($token.Substring(0, 20))-cleanup" }
   foreach ($name in @($group, $account, $vault, $workflow, $Values.automationRunbookName, $Values.automationScheduleName, $Values.automationRuntimeEnvironmentName)) {
     if ($name -cnotmatch '^[a-zA-Z0-9_][a-zA-Z0-9_.()-]{0,89}$' -or $name.EndsWith('.')) { throw 'Invalid or empty ARM resource name in the deployment target.' }
   }
@@ -229,62 +235,51 @@ function Get-DeviceCleanupScheduleLink {
   param($AccountId, $RunbookName, $ScheduleName)
 
   $root = "$AccountId/jobSchedules"
-  $url = "https://management.azure.com${root}?api-version=2024-10-23"
-  $visited = @{}
-  $links = @()
-  while ($url) {
-    $uri = [uri] $url
-    if ($uri.GetLeftPart([System.UriPartial]::Authority) -ne 'https://management.azure.com' -or
-        $uri.AbsolutePath -ne $root -or $visited.ContainsKey($url)) {
-      throw "Unexpected Automation link collection or pagination. $DeviceCleanupMigration"
-    }
-    $visited[$url] = $true
-    $page = Invoke-DeviceCleanupAzureRead @('rest', '--method', 'get', '--url', $url)
-    if ($page.value -isnot [array]) { throw "Could not verify the Automation links. $DeviceCleanupMigration" }
-    foreach ($entry in $page.value) {
-      if (-not $entry.properties.runbook.name -or -not $entry.properties.schedule.name) {
-        throw "An Automation link has an unknown runbook or schedule. $DeviceCleanupMigration"
-      }
-      if ($entry.properties.runbook.name -eq $RunbookName -or $entry.properties.schedule.name -eq $ScheduleName) {
-        $links += $entry
-      }
-    }
-    $url = $page['nextLink']
+  $deterministicId = Get-DeviceCleanupNewLinkId @{
+    automationAccountId = $AccountId
+    runbookId = "$AccountId/runbooks/$RunbookName"
+    scheduleId = "$AccountId/schedules/$ScheduleName"
   }
+  $links = @(Get-DeviceCleanupArmCollection $root | Where-Object {
+    if (-not $_.properties.runbook.name -or -not $_.properties.schedule.name) {
+      throw "An Automation link has an unknown runbook or schedule. $DeviceCleanupMigration"
+    }
+    $_.properties.runbook.name -eq $RunbookName -or $_.properties.schedule.name -eq $ScheduleName -or $_.id -eq $deterministicId
+  })
   if ($links.Count -eq 0) { return }
   if ($links.Count -ne 1 -or $links[0].properties.schedule.name -ne $ScheduleName -or $links[0].properties.runbook.name -ne $RunbookName -or
       $links[0].id -notmatch ('^' + [regex]::Escape($root) + '/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$')) {
     throw "Unexpected or competing Automation links. $DeviceCleanupMigration"
   }
-  $link = $links[0]
-  $rawParameters = $link.properties.parameters
+  $listed = ConvertTo-DeviceCleanupScheduleLink $links[0]
+  $exact = ConvertTo-DeviceCleanupScheduleLink (Get-DeviceCleanupArmResource $listed.id '2024-10-23')
+  if ((Get-DeviceCleanupLinkSnapshot $listed | ConvertTo-Json -Depth 12 -Compress) -cne
+      (Get-DeviceCleanupLinkSnapshot $exact | ConvertTo-Json -Depth 12 -Compress)) {
+    throw "Automation link listing and exact read disagree. $DeviceCleanupMigration"
+  }
+  return $exact
+}
+
+function ConvertTo-DeviceCleanupScheduleLink {
+  param($Link)
+  $worker = $Link.properties['runOn']
+  if ($null -ne $worker -and ($worker -isnot [string] -or $worker -notmatch '^[a-zA-Z0-9_. -]{0,128}$')) {
+    throw "The Automation worker group is unrecognized. $DeviceCleanupMigration"
+  }
+  $rawParameters = $Link.properties.parameters
   if ($rawParameters -isnot [System.Collections.IDictionary]) { throw "Automation link parameters are unknown. $DeviceCleanupMigration" }
   $parameters = @{}
   foreach ($key in $rawParameters.Keys) {
     if ($parameters.ContainsKey($key)) { throw "Duplicate Automation schedule parameter. $DeviceCleanupMigration" }
     $parameters[$key] = $rawParameters[$key]
   }
-  if ($parameters.ContainsKey('DisableBatchOverrideCount')) { throw "Schedule link '$($link.id)' pins the one-off DisableBatchOverrideCount. $DeviceCleanupMigration" }
-  $link.properties.parameters = $parameters
-  return $link
-}
-
-function Get-DeviceCleanupLinkEvidence {
-  param($Link)
-
-  if (-not $Link) { return }
-  $evidence = [ordered]@{ id = $Link.id }
-  foreach ($key in @('DisableEnabled', 'DeleteEnabled', 'IntuneCheckInAttributeNumber', 'DefenderCheckInAttributeNumber',
-                    'DisableAfterDays', 'DeleteAfterDays', 'MaxDisableCount', 'MaxDeleteCount', 'ExcludedDeviceGroupId')) {
-    $value = $Link.properties.parameters[$key]
-    $evidence[$key] = if ($value -is [string] -and $value -match '^(true|false|[0-9]+|[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})$') { $value }
-    elseif ($value -is [bool] -or $value -is [int] -or $value -is [long]) { $value } else { $null }
-  }
-  return $evidence
+  if ($parameters.ContainsKey('DisableBatchOverrideCount')) { throw "Schedule link '$($Link.id)' pins the one-off DisableBatchOverrideCount. $DeviceCleanupMigration" }
+  $Link.properties.parameters = $parameters
+  return $Link
 }
 
 function Get-DeviceCleanupGroups {
-  param($Values)
+  param($Values, [switch] $Existing, $Effective)
 
   $environment = $Values.environmentName
   $groups = [ordered]@{
@@ -302,16 +297,26 @@ function Get-DeviceCleanupGroups {
   if (-not $groups.exclusion.name -and -not $groups.exclusion.id) { $groups.exclusion.name = "$environment - Device cleanup exclusions" }
   if (-not $groups.recovery.name -and -not $groups.recovery.id) { $groups.recovery.name = 'device-cleanup-recovery' }
 
+  if ($Effective) {
+    if ($groups.exclusion.id -and $groups.exclusion.id -ne $Effective.ExcludedDeviceGroupId) {
+      throw "Configured exclusion ID differs from the effective exclusion. $DeviceCleanupMigration"
+    }
+    $groups.exclusion.id = $Effective.ExcludedDeviceGroupId
+    if (-not $groups.exclusion.id) { throw "The existing schedule has no verified exclusion group. $DeviceCleanupMigration" }
+    if (-not $Values.exclusionDeviceGroupName) { $groups.exclusion.name = '' }
+  }
   foreach ($source in @('Intune', 'Defender')) {
     $slot = $Values["${source}CheckInExtensionAttributeNumber"]
+    if ($Effective) { $slot = [int] $Effective["${source}CheckInAttributeNumber"] }
     $rule = $Values["${source}DynamicGroupRule"]
-    if ($Values["${source}DynamicGroupEnabled"] -and ($slot -gt 0 -or $rule)) {
+    if (($Values["${source}DynamicGroupEnabled"] -or ($Effective -and $slot -gt 0)) -and ($slot -gt 0 -or $rule)) {
       if (-not $rule) { $rule = "device.extensionAttribute$slot -startsWith `"Stale|`"" }
       $name = $Values["${source}DynamicGroupName"]
       if (-not $name) { $name = "$environment - $source stale devices" }
       $groups[$source.ToLowerInvariant()] = @{
         name = $name
         rule = $rule
+        inspectOnly = -not $Values["${source}DynamicGroupEnabled"]
         description = "Managed by azd-device-cleanup environment '$environment'. Default purpose: devices whose ${source}-derived extension attribute is stale. Membership rule: $rule"
       }
     }
@@ -320,7 +325,8 @@ function Get-DeviceCleanupGroups {
   $names = @{}
   $ids = @{}
   $graph = 'https://graph.microsoft.com/v1.0/groups'
-  $select = 'id,displayName,securityEnabled,mailEnabled,groupTypes'
+  $select = 'id,displayName,description,securityEnabled,mailEnabled,groupTypes,membershipRule,membershipRuleProcessingState'
+  $groupsToOmit = @()
   foreach ($role in $groups.Keys) {
     $group = $groups[$role]
     if ($group.id) {
@@ -338,113 +344,36 @@ function Get-DeviceCleanupGroups {
       $escaped = $group.name.Replace("'", "''")
       $filter = [Uri]::EscapeDataString("displayName eq '$escaped'")
       $result = Invoke-DeviceCleanupAzureRead @('rest', '--method', 'get', '--url', "$graph`?`$filter=$filter&`$select=$select")
-      if ($result.value -isnot [array] -or $result.'@odata.nextLink' -or $result.value.Count -ne 0) {
-        throw "The $role name '$($group.name)' is already in use or its uniqueness is unknown. For an assigned group, specify its reviewed object ID, or choose a unique name."
+      if ($result.value -isnot [array] -or $result.'@odata.nextLink' -or $result.value.Count -gt 1) {
+        throw "The $role group name '$($group.name)' is ambiguous. Specify its exact reviewed target."
+      }
+      if ($result.value.Count -eq 0) {
+        if ($group.inspectOnly) { $groupsToOmit += $role }
+      }
+      else {
+        $record = $result.value[0]
+        $correctType = if ($group.rule) {
+          $record.groupTypes.Count -eq 1 -and $record.groupTypes[0] -eq 'DynamicMembership' -and
+            $record.membershipRule -ceq $group.rule -and $record.membershipRuleProcessingState -eq 'On'
+        } else { $record.groupTypes -is [array] -and $record.groupTypes.Count -eq 0 }
+        if (-not $Existing -or $record.id -notmatch $DeviceCleanupObjectIdPattern -or $record.displayName -ne $group.name -or
+            $record.securityEnabled -ne $true -or $record.mailEnabled -ne $false -or -not $correctType -or
+            $record.description -cne $group.description -or $ids.ContainsKey($record.id)) {
+          throw "Cannot verify the exact owned $role group '$($group.name)'. Use an explicit ID for an assigned group or reconcile its ownership and settings."
+        }
+        $group.id = $record.id
+        $ids[$group.id] = $role
       }
     }
     if (-not $group.name -or $names.ContainsKey($group.name)) { throw 'Entra group names must identify distinct group targets.' }
     $names[$group.name] = $role
   }
+  foreach ($role in $groupsToOmit) { $groups.Remove($role) }
   return $groups
 }
 
-function Get-DeviceCleanupPlan {
-  param($Context, $Intent, $Target, $Groups)
-
-  $groupTargets = [ordered]@{}
-  foreach ($role in $Groups.Keys) {
-    $groupTargets[$role] = [ordered]@{ name = $Groups[$role].name; id = $Groups[$role].id }
-  }
-  $plan = [ordered]@{
-    context = $Context
-    target = $Target
-    parameters = $Intent.values
-    groups = $groupTargets
-    templateHash = (Get-FileHash -LiteralPath (Join-Path $PSScriptRoot '../infra/main.json')).Hash
-    runbookHash = (Get-FileHash -LiteralPath (Join-Path $PSScriptRoot '../runbooks/DeviceCleanup.ps1')).Hash
-  }
-  $plan.fingerprint = Get-DeviceCleanupHash ($plan | ConvertTo-Json -Depth 8 -Compress)
-  $plan.approval = $plan.fingerprint, $Context.tenantId, $Context.subscriptionId, $Context.principalId, $Target.environment, $Target.location, $Target.resourceGroup -join ':'
-  $plan.sources = $Intent.sources
-  $plan.effects = @('deploy Azure resources', 'grant managed identity API and Key Vault permissions', 'configure Entra groups and recovery access', 'publish and link the scheduled runbook')
-  return $plan
-}
-
-function Assert-DeviceCleanupApproval {
-  param($Plan, $Approval)
-
-  if ($Plan.approval -cne $Approval) {
-    throw 'Review DEVICE_CLEANUP_PLAN, then set DEVICE_CLEANUP_APPROVED_PLAN to its exact approval value in the selected azd environment before provisioning. A changed plan requires a new review.'
-  }
-}
-
-function Assert-DeviceCleanupLocks {
-  param($Context, $Target, [switch] $BeforeArm, [switch] $ExpectDeleteLock)
-
-  $arguments = @('lock', 'list', '--subscription', $Context.subscriptionId)
-  if (-not $BeforeArm) { $arguments += @('--resource-group', $Target.resourceGroup) }
-  $locks = Invoke-DeviceCleanupAzureRead $arguments
-  if ($locks -isnot [array]) { throw "Unable to verify the management locks. $DeviceCleanupMigration" }
-  $subscriptionPrefix = "/subscriptions/$($Context.subscriptionId)/providers/Microsoft.Authorization/locks/"
-  if ($BeforeArm) {
-    $locks = @($locks | Where-Object { -not $_.id -or $_.id.StartsWith($subscriptionPrefix, [StringComparison]::OrdinalIgnoreCase) })
-  }
-  else {
-    # Group-scoped listing alone does not establish inherited subscription locks.
-    $subscriptionLocks = Invoke-DeviceCleanupAzureRead @('lock', 'list', '--subscription', $Context.subscriptionId)
-    if ($subscriptionLocks -isnot [array]) { throw "Unable to verify inherited management locks. $DeviceCleanupMigration" }
-    $locks = @($locks) + @($subscriptionLocks | Where-Object { -not $_.id -or $_.id.StartsWith($subscriptionPrefix, [StringComparison]::OrdinalIgnoreCase) })
-  }
-  $expectedId = "$($Target.resourceGroupId)/providers/Microsoft.Authorization/locks/resource-group-delete-lock"
-  if (($ExpectDeleteLock -and ($locks.Count -ne 1 -or $locks[0].id -ne $expectedId -or $locks[0].level -ne 'CanNotDelete')) -or
-      (-not $ExpectDeleteLock -and $locks.Count -ne 0)) {
-    throw "The management locks differ from the expected fresh deployment state. $DeviceCleanupMigration"
-  }
-}
-
-function Assert-DeviceCleanupFreshTarget {
-  param($Context, $Target, $Intent)
-
-  $groups = Invoke-DeviceCleanupAzureRead @('group', 'list', '--subscription', $Context.subscriptionId)
-  if ($groups -isnot [array]) { throw 'Could not verify resource group ownership in the selected subscription.' }
-  $matching = @($groups | Where-Object { $_.name -eq $Target.resourceGroup -or $_.tags.'azd-env-name' -eq $Target.environment })
-  if ($matching.Count -eq 0) {
-    $exists = Invoke-DeviceCleanupAzureRead @('group', 'exists', '--subscription', $Context.subscriptionId, '--name', $Target.resourceGroup)
-    if ($exists -isnot [bool] -or $exists) { throw "The exact target group is present or its absence is unknown. $DeviceCleanupMigration" }
-    return
-  }
-  if ($matching.Count -ne 1 -or $matching[0].id -ne $Target.resourceGroupId -or
-      $matching[0].location -ne $Target.location -or $matching[0].tags.'azd-env-name' -ne $Target.environment -or
-      $matching[0].tags.purpose -ne 'device-cleanup') {
-    throw "The selected target diverges from existing resources or ownership is ambiguous. $DeviceCleanupMigration"
-  }
-
-  $accounts = Invoke-DeviceCleanupAzureRead @('resource', 'list', '--subscription', $Context.subscriptionId, '--resource-group', $Target.resourceGroup, '--resource-type', 'Microsoft.Automation/automationAccounts')
-  if ($accounts -isnot [array] -or $accounts.Count -ne 1) { throw "Cannot identify the exact existing Automation account. $DeviceCleanupMigration" }
-  $account = $accounts[0]
-  if ($account.id -ne "$($Target.resourceGroupId)/providers/Microsoft.Automation/automationAccounts/$($account.name)" -or
-      $account.name -notmatch '^[a-zA-Z0-9-]+$' -or $account.location -ne $Target.location -or
-      $account.tags.'azd-env-name' -ne $Target.environment -or $account.tags.purpose -ne 'device-cleanup' -or
-      ($Intent.values.automationAccountName -and $account.name -ne $Target.automationAccount)) {
-    throw "The existing Automation account differs from the selected target or its ownership is unknown. $DeviceCleanupMigration"
-  }
-  $link = Get-DeviceCleanupScheduleLink $account.id $Target.runbook $Target.schedule
-  $record = [ordered]@{
-    schemaVersion = 2
-    status = 'blocked'
-    context = $Context
-    resourceGroupId = $Target.resourceGroupId
-    automationAccountId = $account.id
-    runbook = $Target.runbook
-    schedule = $Target.schedule
-    observedLink = Get-DeviceCleanupLinkEvidence $link
-  }
-  Write-Host ('DEVICE_CLEANUP_PLAN ' + ($record | ConvertTo-Json -Depth 6 -Compress))
-  throw $DeviceCleanupMigration
-}
-
 function Assert-DeviceCleanupArmOutputs {
-  param($Outputs, $Context, $Target, $Intent, $Fingerprint, $DeploymentName)
+  param($Outputs, $Context, $Target, $Intent, $Approval, $DeploymentName)
 
   if ($Outputs.DEVICE_CLEANUP_ARM_SCOPE_MATCHED.value -isnot [bool] -or -not $Outputs.DEVICE_CLEANUP_ARM_SCOPE_MATCHED.value) {
     throw 'ARM rejected the approved scope. Verify the azd principal, tenant, subscription, environment, location and resource group.'
@@ -455,7 +384,7 @@ function Assert-DeviceCleanupArmOutputs {
     AZURE_TENANT_ID = $Context.tenantId
     DEVICE_CLEANUP_PROVISIONING_PRINCIPAL_ID = $Context.principalId
     DEVICE_CLEANUP_DEPLOYMENT_NAME = $DeploymentName
-    DEVICE_CLEANUP_REVIEWED_PLAN = $Fingerprint
+    DEVICE_CLEANUP_REVIEWED_PLAN = $Approval
   }
   foreach ($name in $DeviceCleanupOutputs.Keys) {
     $value = $values[$name]
@@ -500,67 +429,11 @@ function Get-DeviceCleanupArmResource {
 }
 
 function Assert-DeviceCleanupOwnership {
-  param($Resource, $Target, $Fingerprint, $DeploymentName)
+  param($Resource, $Target)
 
   if ($Resource.tags.'azd-env-name' -cne $Target.environment -or $Resource.tags.purpose -cne 'device-cleanup' -or
-      $Resource.location -ne $Target.location -or $Resource.tags.'device-cleanup-deployment' -cne $DeploymentName -or
-      $Resource.tags.'device-cleanup-plan' -cne $Fingerprint) {
-    throw "ARM ownership, location or deployment stamp differs for '$($Resource.id)'."
-  }
-}
-
-function Assert-DeviceCleanupResourceTargets {
-  param($Context, $Target, $Values, $Outputs, $Fingerprint, $DeploymentName)
-
-  $group = Get-DeviceCleanupArmResource $Target.resourceGroupId '2024-03-01'
-  $account = Get-DeviceCleanupArmResource $Target.automationAccountId '2024-10-23'
-  $vault = Get-DeviceCleanupArmResource $Target.vaultId '2023-07-01'
-  foreach ($resource in @($group, $account, $vault)) {
-    Assert-DeviceCleanupOwnership $resource $Target $Fingerprint $DeploymentName
-  }
-  $principalId = $Outputs.AUTOMATION_ACCOUNT_PRINCIPAL_ID.value
-  if ($account.identity.type -ne 'SystemAssigned' -or $account.identity.tenantId -ne $Context.tenantId -or
-      $principalId -notmatch $DeviceCleanupObjectIdPattern -or $principalId -ne $account.identity.principalId) {
-    throw 'The Automation managed identity differs from the exact ARM account and tenant.'
-  }
-  if ($vault.properties.tenantId -ne $Context.tenantId -or $vault.properties.enableRbacAuthorization -ne $true -or
-      $vault.properties.enablePurgeProtection -ne $true -or $vault.properties.softDeleteRetentionInDays -ne $Values.retentionInDays) {
-    throw 'The archive vault has a different tenant or protection configuration.'
-  }
-  if ($Target.workflowId) {
-    $workflow = Get-DeviceCleanupArmResource $Target.workflowId '2019-05-01' '{id:id,tags:tags,location:location,state:properties.state,forward:properties.parameters.forwardNotifications.value}'
-    Assert-DeviceCleanupOwnership $workflow $Target $Fingerprint $DeploymentName
-    if ($workflow.state -ne 'Enabled' -or $workflow.forward -ne $false) { throw 'The notification workflow differs from the reviewed configuration.' }
-  }
-  $runtime = Get-DeviceCleanupArmResource $Target.runtimeId '2024-10-23'
-  $runbook = Get-DeviceCleanupArmResource $Target.runbookId '2024-10-23'
-  if ($runtime.properties.runtime.language -ne 'PowerShell' -or $runtime.properties.runtime.version -ne '7.6' -or
-      $runbook.properties.runtimeEnvironment -ne $Target.runtime -or $runbook.properties.state -ne 'New') {
-    throw "The Automation runtime or runbook differs from the expected fresh state. $DeviceCleanupMigration"
-  }
-  Assert-DeviceCleanupSchedule $Target $Values $Outputs
-  return $principalId
-}
-
-function Assert-DeviceCleanupSchedule {
-  param($Target, $Values, $Outputs)
-
-  $schedule = Get-DeviceCleanupArmResource $Target.scheduleId '2024-10-23'
-  $start = [datetimeoffset] $Outputs.CLEANUP_SCHEDULE_START_TIME.value
-  if ($start -le [datetimeoffset]::UtcNow.AddMinutes(1) -or -not $schedule.properties.startTime -or
-      [datetimeoffset] $schedule.properties.startTime -ne $start -or $schedule.properties.isEnabled -ne $true -or
-      $schedule.properties.frequency -ne $Values.cleanupScheduleFrequency -or $schedule.properties.interval -ne $Values.cleanupScheduleInterval -or
-      $schedule.properties.timeZone -ne $Values.cleanupScheduleTimeZone -or -not $schedule.properties.nextRun -or
-      [datetimeoffset] $schedule.properties.nextRun -le [datetimeoffset]::UtcNow.AddMinutes(1)) {
-    throw "The schedule differs from the reviewed cadence or its next run is too close to verify safely. $DeviceCleanupMigration"
-  }
-}
-
-function Assert-DeviceCleanupNoLink {
-  param($Target)
-
-  if (Get-DeviceCleanupScheduleLink $Target.automationAccountId $Target.runbook $Target.schedule) {
-    throw "A schedule link already exists or appeared during provisioning. $DeviceCleanupMigration"
+      $Resource.location -ne $Target.location) {
+    throw "ARM ownership or location differs for '$($Resource.id)'. $DeviceCleanupMigration"
   }
 }
 
@@ -575,5 +448,416 @@ function Assert-DeviceCleanupCreatedLink {
     if ($value -isnot [string] -or $value -ne $Parameters[$key]) {
       throw "The scheduled argument '$key' differs from the reviewed value. $DeviceCleanupMigration"
     }
+  }
+}
+
+function Get-DeviceCleanupArmCollection {
+  param([string] $Path)
+
+  $url = "https://management.azure.com${Path}?api-version=2024-10-23"
+  $visited = @{}
+  while ($url) {
+    $uri = [uri] $url
+    if ($uri.GetLeftPart([System.UriPartial]::Authority) -ne 'https://management.azure.com' -or
+        $uri.AbsolutePath -ne $Path -or $visited.ContainsKey($url)) {
+      throw "Unexpected Automation collection pagination. $DeviceCleanupMigration"
+    }
+    $visited[$url] = $true
+    $page = Invoke-DeviceCleanupAzureRead @('rest', '--method', 'get', '--url', $url)
+    if ($page.value -isnot [array]) { throw "Could not verify the Automation collection '$Path'." }
+    $page.value
+    $url = $page['nextLink']
+  }
+}
+
+function Get-DeviceCleanupInventory {
+  param($Context, $Values)
+
+  $target = Get-DeviceCleanupTarget $Context $Values
+  $groups = Invoke-DeviceCleanupAzureRead @('group', 'list', '--subscription', $Context.subscriptionId)
+  if ($groups -isnot [array]) { throw 'Could not verify resource group ownership in the selected subscription.' }
+  $matching = @($groups | Where-Object { $_.name -eq $target.resourceGroup -or $_.tags.'azd-env-name' -eq $target.environment })
+  $assets = [ordered]@{}
+  if ($matching.Count -eq 0) {
+    $exists = Invoke-DeviceCleanupAzureRead @('group', 'exists', '--subscription', $Context.subscriptionId, '--name', $target.resourceGroup)
+    if ($exists -isnot [bool] -or $exists) { throw 'Exact resource group absence could not be established.' }
+    return @{ target = $target; assets = $assets; mask = '-'; link = $null }
+  }
+  if ($matching.Count -ne 1 -or $matching[0].id -ne $target.resourceGroupId) {
+    throw "Resource group selection or ownership is ambiguous. $DeviceCleanupMigration"
+  }
+  $assets.g = Get-DeviceCleanupArmResource $target.resourceGroupId '2024-03-01'
+  Assert-DeviceCleanupOwnership $assets.g $target
+
+  $resources = Invoke-DeviceCleanupAzureRead @('resource', 'list', '--subscription', $Context.subscriptionId, '--resource-group', $target.resourceGroup)
+  if ($resources -isnot [array]) { throw 'Could not verify the resources in the exact resource group.' }
+  $names = @{}
+  $top = @(
+    @{ key = 'a'; name = 'account'; type = 'Microsoft.Automation/automationAccounts'; parameter = 'automationAccountName'; api = '2024-10-23'; id = 'automationAccountId' }
+    @{ key = 'v'; name = 'vault'; type = 'Microsoft.KeyVault/vaults'; parameter = 'keyVaultName'; api = '2023-07-01'; id = 'vaultId' }
+    @{ key = 'w'; name = 'workflow'; type = 'Microsoft.Logic/workflows'; parameter = 'logicAppNotificationWorkflowName'; api = '2019-05-01'; id = 'workflowId' }
+  )
+  foreach ($item in $top) {
+    if ($item.key -eq 'w' -and -not $target.workflow) { continue }
+    $configured = $Values[$item.parameter]
+    $matches = @($resources | Where-Object { $_.type -eq $item.type -and (-not $configured -or $_.name -eq $configured) })
+    if ($matches.Count -gt 1) { throw "Multiple $($item.type) targets. Specify the exact existing name in '$($item.parameter)'." }
+    if ($matches.Count -eq 0) {
+      if ($configured -and @($resources | Where-Object { $_.type -eq $item.type -and $_.tags.'azd-env-name' -eq $target.environment }).Count) {
+        throw "Configured '$($item.parameter)' diverges from an owned resource. $DeviceCleanupMigration"
+      }
+      continue
+    }
+    $names[$item.name] = $matches[0].name
+    $target = Get-DeviceCleanupTarget $Context $Values $names
+    if ($matches[0].id -ne $target[$item.id]) { throw "The exact $($item.name) resource ID could not be verified." }
+    $query = if ($item.key -eq 'w') { '{id:id,tags:tags,location:location,state:properties.state,forward:properties.parameters.forwardNotifications.value}' }
+    $assets[$item.key] = Get-DeviceCleanupArmResource $target[$item.id] $item.api $query
+    Assert-DeviceCleanupOwnership $assets[$item.key] $target
+  }
+  $link = $null
+  if ($assets.a) {
+    if ($assets.a.identity.type -ne 'SystemAssigned' -or $assets.a.identity.tenantId -ne $Context.tenantId -or
+        $assets.a.identity.principalId -notmatch $DeviceCleanupObjectIdPattern) {
+      throw 'The Automation managed identity differs from the exact ARM account and tenant.'
+    }
+    $link = Get-DeviceCleanupScheduleLink $target.automationAccountId $target.runbook $target.schedule
+    foreach ($child in @(
+      @{ key = 't'; collection = 'runtimeEnvironments'; id = $target.runtimeId }
+      @{ key = 'r'; collection = 'runbooks'; id = $target.runbookId }
+      @{ key = 's'; collection = 'schedules'; id = $target.scheduleId }
+    )) {
+      $entries = @(Get-DeviceCleanupArmCollection "$($target.automationAccountId)/$($child.collection)")
+      $matches = @($entries | Where-Object { $_.id -eq $child.id })
+      if ($matches.Count -gt 1 -or @($entries | Where-Object { -not $_.id }).Count) {
+        throw "Could not identify the exact Automation $($child.collection) target."
+      }
+      if ($matches.Count -eq 1) { $assets[$child.key] = Get-DeviceCleanupArmResource $child.id '2024-10-23' }
+      elseif ($entries.Count -gt 0 -and $child.key -ne 't') {
+        throw "The configured $($child.collection) target is missing while other assets exist. Confirm the exact names before repair."
+      }
+    }
+  }
+  if ($assets.t -and ($assets.t.properties.runtime.language -ne 'PowerShell' -or $assets.t.properties.runtime.version -ne '7.6')) {
+    throw 'The live Automation runtime differs from PowerShell 7.6.'
+  }
+  if ($assets.r -and ($assets.r.properties.runbookType -ne 'PowerShell' -or $assets.r.properties.runtimeEnvironment -ne $target.runtime -or
+      $assets.r.properties.state -notin @('New', 'Edit', 'Published'))) {
+    throw 'The exact Automation runbook has an unexpected state, type or runtime.'
+  }
+  if ($assets.v -and ($assets.v.properties.tenantId -ne $Context.tenantId -or $assets.v.properties.enableRbacAuthorization -ne $true -or
+      $assets.v.properties.enablePurgeProtection -ne $true -or (-not $link -and $assets.v.properties.softDeleteRetentionInDays -ne $Values.retentionInDays))) {
+    throw 'The archive vault has a different tenant or protection configuration.'
+  }
+  if ($assets.w -and -not $link -and ($assets.w.state -ne 'Enabled' -or $assets.w.forward -ne $false)) {
+    throw 'The notification workflow differs from the inert installation configuration.'
+  }
+  $mask = ($assets.Keys -join '') + $(if ($link) { 'l' })
+  return @{ target = $target; assets = $assets; mask = $mask; link = $link }
+}
+
+$DeviceCleanupJobInputs = [ordered]@{
+  SecretNamePrefix = 'secretNamePrefix'
+  DisableAfterDays = 'deviceDisableAfterDays'
+  DeleteAfterDays = 'deviceDeleteAfterDays'
+  MaxDisableCount = 'maxDisableCount'
+  MaxDeleteCount = 'maxDeleteCount'
+  DisableEnabled = 'disableEnabled'
+  DeleteEnabled = 'deleteEnabled'
+  IntuneCheckInAttributeNumber = 'intuneCheckInExtensionAttributeNumber'
+  DefenderCheckInAttributeNumber = 'defenderCheckInExtensionAttributeNumber'
+  PrimaryArchiveUserCollectionEnabled = 'primaryArchiveUserCollectionEnabled'
+  AdvancedHuntingEnabled = 'advancedHuntingEnabled'
+  AdvancedHuntingLookbackDays = 'advancedHuntingLookbackDays'
+}
+$DeviceCleanupWritePins = @('DisableEnabled', 'DeleteEnabled', 'IntuneCheckInAttributeNumber', 'DefenderCheckInAttributeNumber')
+
+function ConvertTo-DeviceCleanupArgument {
+  param($Value)
+  if ($Value -is [bool]) { return ([string] $Value).ToLowerInvariant() }
+  return [string] $Value
+}
+
+function Get-DeviceCleanupRunbookContent {
+  param($Context, $Path, [switch] $AllowMissing)
+
+  $token = az account get-access-token --subscription $Context.subscriptionId --resource https://management.azure.com/ --query accessToken --output tsv --only-show-errors
+  if ($LASTEXITCODE -ne 0 -or -not $token) { throw 'Could not authenticate the runbook content read.' }
+  try {
+    $response = Invoke-WebRequest -Uri "https://management.azure.com${Path}?api-version=2024-10-23" -Headers @{ Authorization = "Bearer $token" } -MaximumRedirection 0
+    if ($response.StatusCode -ne 200) { throw 'Unexpected content response.' }
+    $content = if ($response.Content -is [byte[]]) { [Text.Encoding]::UTF8.GetString($response.Content) } else { [string] $response.Content }
+    if ([string]::IsNullOrWhiteSpace($content)) { throw 'Empty content response.' }
+    return $content.Replace("`r`n", "`n")
+  }
+  catch {
+    if ($AllowMissing -and $_.Exception.Response -and [int] $_.Exception.Response.StatusCode -eq 404) { return }
+    throw "Runbook content could not be verified at '$Path'. $DeviceCleanupMigration"
+  }
+}
+
+function Get-DeviceCleanupLiteralDefaults {
+  param([string] $Content)
+
+  $template = (Get-Content -LiteralPath (Join-Path $PSScriptRoot '../runbooks/DeviceCleanup.ps1') -Raw).Replace("`r`n", "`n")
+  $errors = $null
+  $ast = [System.Management.Automation.Language.Parser]::ParseInput($Content, [ref] $null, [ref] $errors)
+  $expected = [System.Management.Automation.Language.Parser]::ParseInput($template, [ref] $null, [ref] $null)
+  if (@($errors).Count -or -not $ast.ParamBlock -or $ast.ParamBlock.Parameters.Count -ne $expected.ParamBlock.Parameters.Count) {
+    throw "The exact published or draft runbook has an unknown parameter signature. $DeviceCleanupMigration"
+  }
+  $defaults = @{}
+  $normalized = $Content
+  # Reverse order keeps the original AST offsets valid as literals are replaced.
+  for ($i = $ast.ParamBlock.Parameters.Count - 1; $i -ge 0; $i--) {
+    $current = $ast.ParamBlock.Parameters[$i]
+    $shipped = $expected.ParamBlock.Parameters[$i]
+    $name = $current.Name.VariablePath.UserPath
+    $literal = $current.DefaultValue
+    if ($name -cne $shipped.Name.VariablePath.UserPath -or $literal -isnot [System.Management.Automation.Language.StringConstantExpressionAst] -or
+        $literal.StringConstantType -ne 'SingleQuoted' -or $literal.Value -match '^__[A-Z][A-Z_]+__$|[\r\n]') {
+      throw "A runbook default is missing, computed or unrecognized. $DeviceCleanupMigration"
+    }
+    $defaults[$name] = $literal.Value
+    $extent = $literal.Extent
+    $normalized = $normalized.Substring(0, $extent.StartOffset) + $shipped.DefaultValue.Extent.Text + $normalized.Substring($extent.EndOffset)
+  }
+  if ($normalized.TrimEnd() -cne $template.TrimEnd()) {
+    throw "The published or draft runbook is outside the supported Device Cleanup revision. Review the exact source and defaults in controlled maintenance. $DeviceCleanupMigration"
+  }
+  return $defaults
+}
+
+function Assert-DeviceCleanupJobArguments {
+  param($Arguments, $Context, $Target)
+
+  foreach ($name in @('DisableEnabled', 'DeleteEnabled', 'PrimaryArchiveUserCollectionEnabled', 'AdvancedHuntingEnabled',
+      'NotificationsEnabled', 'NotifyOnSuccess', 'NotifyOnFailure', 'NotifyOnNoAction')) {
+    if ($Arguments[$name] -notmatch '^(true|false)$') { throw "Cannot verify boolean runbook input '$name'. $DeviceCleanupMigration" }
+  }
+  $ranges = @{
+    IntuneCheckInAttributeNumber = @(0, 15); DefenderCheckInAttributeNumber = @(0, 15); AdvancedHuntingLookbackDays = @(1, 30)
+    DisableAfterDays = @(1, [int]::MaxValue); DeleteAfterDays = @(1, [int]::MaxValue)
+    MaxDisableCount = @(1, [int]::MaxValue); MaxDeleteCount = @(1, [int]::MaxValue)
+  }
+  foreach ($name in $ranges.Keys) {
+    $number = 0
+    if (-not [int]::TryParse($Arguments[$name], [ref] $number) -or $number -lt $ranges[$name][0] -or $number -gt $ranges[$name][1]) {
+      throw "Cannot verify integer runbook input '$name'. $DeviceCleanupMigration"
+    }
+  }
+  if ([int] $Arguments.DeleteAfterDays -le [int] $Arguments.DisableAfterDays -or
+      ([int] $Arguments.IntuneCheckInAttributeNumber -gt 0 -and [int] $Arguments.IntuneCheckInAttributeNumber -eq [int] $Arguments.DefenderCheckInAttributeNumber) -or
+      $Arguments.DisableBatchOverrideCount -or $Arguments.KeyVaultName -ne $Target.vault -or $Arguments.SecretNamePrefix -notmatch '^[a-z0-9-]{1,90}$' -or
+      $Arguments.ExcludedDeviceGroupId -notmatch $DeviceCleanupObjectIdPattern -or $Arguments.EnvironmentName -ne $Target.environment -or
+      $Arguments.SubscriptionId -ne $Context.subscriptionId -or $Arguments.ResourceGroupName -ne $Target.resourceGroup -or
+      $Arguments.AutomationAccountName -ne $Target.automationAccount -or $Arguments.AutomationRunbookName -ne $Target.runbook) {
+    throw "The exact runbook defaults or pins have unsafe limits, exclusions, or target settings. $DeviceCleanupMigration"
+  }
+}
+
+function Resolve-DeviceCleanupScheduledArguments {
+  param($Pins, $Defaults, $Context, $Target)
+
+  $resolved = @{} + $defaults
+  foreach ($name in $pins.Keys) {
+    $value = $pins[$name]
+    if (-not $defaults.ContainsKey($name) -or $null -eq $value -or ($value -isnot [string] -and $value -isnot [bool] -and $value -isnot [int] -and $value -isnot [long])) {
+      throw "Unrecognized scheduled argument. Inspect the exact link and its published runbook. $DeviceCleanupMigration"
+    }
+    $resolved[$name] = ConvertTo-DeviceCleanupArgument $value
+  }
+  Assert-DeviceCleanupJobArguments $resolved $Context $target
+  return $resolved
+}
+
+function Get-DeviceCleanupCadence {
+  param($Schedule)
+  if (-not $Schedule) { return }
+  $p = $Schedule.properties
+  if ($p.isEnabled -isnot [bool] -or -not $p.frequency -or -not $p.timeZone -or -not $p.startTime -or
+      ($p.interval -isnot [long] -and $p.interval -isnot [int]) -or $p.interval -lt 1) {
+    throw "The effective schedule cadence could not be established. $DeviceCleanupMigration"
+  }
+  return [ordered]@{
+    enabled = $p.isEnabled; frequency = $p.frequency; interval = $p.interval; timeZone = $p.timeZone
+    startTime = $p.startTime; expiryTime = $p.expiryTime; advancedSchedule = $p.advancedSchedule
+  }
+}
+
+function Get-DeviceCleanupLocks {
+  param($Context, $Target, [bool] $GroupExists)
+
+  $locks = Invoke-DeviceCleanupAzureRead @('lock', 'list', '--subscription', $Context.subscriptionId)
+  if ($locks -isnot [array]) { throw 'Could not verify inherited management locks.' }
+  $subscriptionPrefix = "/subscriptions/$($Context.subscriptionId)/providers/Microsoft.Authorization/locks/"
+  $locks = @($locks | Where-Object { -not $_.id -or $_.id.StartsWith($subscriptionPrefix, [StringComparison]::OrdinalIgnoreCase) })
+  if ($GroupExists) {
+    $groupLocks = Invoke-DeviceCleanupAzureRead @('lock', 'list', '--subscription', $Context.subscriptionId, '--resource-group', $Target.resourceGroup)
+    if ($groupLocks -isnot [array]) { throw 'Could not verify the exact resource group locks.' }
+    $locks += $groupLocks
+  }
+  $expected = "$($Target.resourceGroupId)/providers/Microsoft.Authorization/locks/resource-group-delete-lock"
+  if ($locks.Count -gt 1 -or ($locks.Count -eq 1 -and ($locks[0].id -ne $expected -or $locks[0].level -ne 'CanNotDelete'))) {
+    throw "Unexpected management lock. Inspect the exact locks before retrying. $DeviceCleanupMigration"
+  }
+  return $locks.Count -eq 1
+}
+
+function Get-DeviceCleanupReview {
+  param($Context, $Intent, $Inventory)
+
+  $target = $Inventory.target
+  $assets = $Inventory.assets
+  $values = $Intent.values
+  $link = $Inventory.link
+  $cadence = Get-DeviceCleanupCadence $assets.s
+  $lockPresent = Get-DeviceCleanupLocks $Context $target ([bool] $assets.g)
+  $effective = [ordered]@{}
+  $publishedDefaults = [ordered]@{}
+  $effectiveSources = [ordered]@{}
+  $defaults = $null
+  $published = $null
+  $draft = $null
+  $mode = if ($link) { 'linked' } elseif ($assets.g) { 'partial' } else { 'fresh' }
+
+  if (-not $link) {
+    foreach ($name in $DeviceCleanupSettings.Keys) {
+      if ($values[$name]) { throw "Device writes requested in '$name' for an unlinked installation. Use the controlled maintenance procedure." }
+    }
+    if ($values.intuneDynamicGroupEnabled -or $values.defenderDynamicGroupEnabled -or $values.intuneDynamicGroupRule -or $values.defenderDynamicGroupRule -or
+        -not $values.enableDeleteLock) {
+      throw 'An unlinked installation requires derived groups off and the delete lock enabled.'
+    }
+    if ($assets.g -and $assets.g.tags.'device-cleanup-inert-install' -cne '1') {
+      throw "Missing link without retained inert installation evidence. Establish the former link, effective arguments and separate authorization for active restoration. $DeviceCleanupMigration"
+    }
+  }
+  elseif (-not ($assets.t -and $assets.r -and $assets.s -and $assets.v) -or
+      ($target.workflow -and -not $assets.w) -or $assets.r.properties.state -eq 'New') {
+    throw "The existing link has missing or unknown dependencies. $DeviceCleanupMigration"
+  }
+
+  if ($assets.r.properties.state -in @('Published', 'Edit')) {
+    $published = Get-DeviceCleanupRunbookContent $Context "$($target.runbookId)/content" -AllowMissing:($assets.r.properties.state -eq 'Edit' -and -not $link)
+    if ($published) { $defaults = Get-DeviceCleanupLiteralDefaults $published }
+    if ($assets.r.properties.state -eq 'Edit') {
+      $draft = Get-DeviceCleanupRunbookContent $Context "$($target.runbookId)/draft/content"
+      if ($link -and $draft -cne $published) { throw "An independent Automation draft already exists. Resolve it before republication. $DeviceCleanupMigration" }
+      if (-not $defaults) { $defaults = Get-DeviceCleanupLiteralDefaults $draft }
+    }
+  }
+
+  $job = [ordered]@{ KeyVaultName = $target.vault }
+  foreach ($name in $DeviceCleanupJobInputs.Keys) { $job[$name] = ConvertTo-DeviceCleanupArgument $values[$DeviceCleanupJobInputs[$name]] }
+  if ($defaults) {
+    Assert-DeviceCleanupJobArguments $defaults $Context $target
+    if (-not $link) {
+      foreach ($name in $DeviceCleanupWritePins) {
+        if ($defaults[$name] -ne $job[$name]) { throw "Missing link with active runbook defaults. Separately authorize any active restoration. $DeviceCleanupMigration" }
+      }
+    }
+  }
+  if ($link) {
+    $pins = $link.properties.parameters
+    $resolved = Resolve-DeviceCleanupScheduledArguments $pins $defaults $Context $target
+    if ($resolved.NotificationsEnabled -eq 'true' -and -not $assets.w) {
+      throw "Retain the existing notification workflow settings to match the published runbook. $DeviceCleanupMigration"
+    }
+    foreach ($name in $DeviceCleanupWritePins) {
+      $requested = $values[$DeviceCleanupJobInputs[$name]]
+      if ($requested -and (ConvertTo-DeviceCleanupArgument $requested) -ne $resolved[$name]) {
+        throw "Requested '$name' differs from the effective link. Use controlled maintenance to change pins or defaults."
+      }
+    }
+  }
+  else { $resolved = $job }
+
+  $groups = Get-DeviceCleanupGroups $values -Existing:([bool] $assets.g) -Effective $(if ($link) { $resolved })
+  if (-not $link) { $job.ExcludedDeviceGroupId = $groups.exclusion.id }
+  foreach ($name in @('KeyVaultName') + @($DeviceCleanupJobInputs.Keys) + @('ExcludedDeviceGroupId')) {
+    $effective[$name] = $resolved[$name]
+    if ($defaults) { $publishedDefaults[$name] = $defaults[$name] }
+    $effectiveSources[$name] = if ($link -and $pins.ContainsKey($name)) { 'schedule-pin' }
+      elseif ($link) { 'published-default' }
+      elseif ($name -eq 'ExcludedDeviceGroupId') { 'verified-group-or-create' }
+      elseif ($name -eq 'KeyVaultName') { 'target' }
+      else { $Intent.sources[$DeviceCleanupJobInputs[$name]] }
+  }
+  $groupTargets = [ordered]@{}
+  foreach ($role in $groups.Keys) {
+    $groupTargets[$role] = [ordered]@{ name = $groups[$role].name; id = $groups[$role].id; rule = $groups[$role].rule }
+  }
+  $graphPermissions = @(Get-RequiredGraphPermissionNames -IntuneCheckInAttributeNumber ([int] $effective.IntuneCheckInAttributeNumber) `
+    -PrimaryArchiveUserCollectionEnabled ($effective.PrimaryArchiveUserCollectionEnabled -eq 'true') -AdvancedHuntingEnabled ($effective.AdvancedHuntingEnabled -eq 'true'))
+  $defenderPermissions = @()
+  if ([int] $effective.DefenderCheckInAttributeNumber -gt 0) { $defenderPermissions = @('Machine.Read.All') }
+  $plan = [ordered]@{
+    schemaVersion = 3; mode = $mode; context = $Context; target = $target
+    existingAssets = $Inventory.mask; managedIdentity = $assets.a.identity.principalId
+    armInputs = $values; armInputSources = $Intent.sources
+    cadence = if ($cadence) { $cadence } else {
+      [ordered]@{ frequency = $values.cleanupScheduleFrequency; interval = $values.cleanupScheduleInterval; timeZone = $values.cleanupScheduleTimeZone
+        startTime = $values.cleanupScheduleStartTime }
+    }
+    scheduleLinkId = if ($link) { $link.id } else { Get-DeviceCleanupNewLinkId $target }
+    worker = if ($link) { $link.properties['runOn'] }
+    omittedParameters = if ($link) { @($defaults.Keys | Where-Object { -not $pins.ContainsKey($_) } | Sort-Object) } else { @() }
+    effective = $effective; effectiveSources = $effectiveSources; publishedDefaults = $publishedDefaults; groups = $groupTargets
+    vaultRetentionInDays = if ($assets.v) { $assets.v.properties.softDeleteRetentionInDays } else { $values.retentionInDays }
+    notificationEffects = [ordered]@{
+      workflow = $target.workflow
+      enabled = if ($link) { $resolved.NotificationsEnabled -eq 'true' } else { $values.logicAppNotificationsEnabled }
+      onSuccess = if ($link) { $resolved.NotifyOnSuccess -eq 'true' } else { $values.logicAppNotifyOnSuccess }
+      onFailure = if ($link) { $resolved.NotifyOnFailure -eq 'true' } else { $values.logicAppNotifyOnFailure }
+      onNoAction = if ($link) { $resolved.NotifyOnNoAction -eq 'true' } else { $values.logicAppNotifyOnNoAction }
+      downstreamForwarding = if ($assets.w) { $assets.w.forward } else { $false }
+    }
+    graphPermissions = $graphPermissions; defenderPermissions = $defenderPermissions
+    vaultGrants = @('Key Vault Secrets Officer on the managed identity', 'Key Vault Secrets User on the recovery group')
+    deleteLock = [ordered]@{ present = $lockPresent; ensure = $values.enableDeleteLock }
+    publication = if ($link) { 'preserve published defaults and existing link' } else { 'publish and verify before attaching inert schedule' }
+  }
+  $evidence = [ordered]@{
+    plan = $plan
+    link = Get-DeviceCleanupLinkSnapshot $link
+    published = if ($published) { Get-DeviceCleanupHash $published }
+    draft = if ($draft) { Get-DeviceCleanupHash $draft }
+    renderedSource = (Get-FileHash -LiteralPath (Join-Path $PSScriptRoot '../runbooks/DeviceCleanup.ps1')).Hash
+  }
+  $digest = Get-DeviceCleanupHash ($evidence | ConvertTo-Json -Depth 20 -Compress)
+  $workflowName = if ($target.workflow) { $target.workflow } else { '-' }
+  $plan.reviewReference = $digest, $Context.tenantId, $Context.subscriptionId, $Context.principalId, $Target.environment, $Target.location,
+    $Target.resourceGroup, $Target.automationAccount, $Target.vault, $workflowName, $Inventory.mask -join ':'
+  return @{ plan = $plan; groups = $groups; job = $job; defaults = $defaults; published = $published; draft = $draft }
+}
+
+function Get-DeviceCleanupLinkSnapshot {
+  param($Link)
+  if (-not $Link) { return }
+  $pins = [ordered]@{}
+  foreach ($key in ($Link.properties.parameters.Keys | Sort-Object)) { $pins[$key.ToLowerInvariant()] = $Link.properties.parameters[$key] }
+  return [ordered]@{ id = $Link.id; runbook = $Link.properties.runbook.name; schedule = $Link.properties.schedule.name; runOn = $Link.properties['runOn']; pins = $pins }
+}
+
+function Get-DeviceCleanupNewLinkId {
+  param($Target)
+  $hash = Get-DeviceCleanupHash ("azd-device-cleanup/jobschedule/v1|$($Target.runbookId)|$($Target.scheduleId)".ToLowerInvariant())
+  $id = $hash.Substring(0, 8) + '-' + $hash.Substring(8, 4) + '-8' + $hash.Substring(13, 3) + '-8' + $hash.Substring(17, 3) + '-' + $hash.Substring(20, 12)
+  return "$($Target.automationAccountId)/jobSchedules/$id"
+}
+
+function Assert-DeviceCleanupLinkAndCadence {
+  param($Inventory, $ExpectedCadence)
+  $target = $Inventory.target
+  $current = Get-DeviceCleanupScheduleLink $target.automationAccountId $target.runbook $target.schedule
+  if ((Get-DeviceCleanupLinkSnapshot $current | ConvertTo-Json -Depth 12 -Compress) -cne
+      (Get-DeviceCleanupLinkSnapshot $Inventory.link | ConvertTo-Json -Depth 12 -Compress)) {
+    throw "The schedule link or its pins changed after review. $DeviceCleanupMigration"
+  }
+  $schedule = Get-DeviceCleanupArmResource $target.scheduleId '2024-10-23'
+  if ((Get-DeviceCleanupCadence $schedule | ConvertTo-Json -Depth 12 -Compress) -cne
+      ($ExpectedCadence | ConvertTo-Json -Depth 12 -Compress)) {
+    throw "The schedule cadence changed after review. $DeviceCleanupMigration"
   }
 }

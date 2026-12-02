@@ -132,6 +132,6 @@ Describe 'Offline inert pilot parameter check' {
             $template | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $parametersPath
             $expectedName = 'defenderDynamicGroupEnabled'
         }
-        { & $check -CheckInertPilotParameters } | Should -Throw "*Inert pilot requires '$expectedName'*"
+        { & $check -CheckInertPilotParameters } | Should -Throw "*Inert pilot requires *'$expectedName'*"
     }
 }

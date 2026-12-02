@@ -4,7 +4,6 @@ Describe 'Conditional permission and configuration parity' {
     $repoRoot=Split-Path $PSScriptRoot -Parent
     . (Join-Path $repoRoot 'scripts/PermissionRequirements.ps1')
     $script:preflight=Get-Content -Raw (Join-Path $repoRoot 'scripts/preflight.ps1')
-    $script:post=Get-Content -Raw (Join-Path $repoRoot 'scripts/postprovision.ps1')
     $script:runbook=Get-Content -Raw (Join-Path $repoRoot 'runbooks/DeviceCleanup.ps1')
     $script:bicep=Get-Content -Raw (Join-Path $repoRoot 'infra/main.bicep')
     $script:parameters=Get-Content -Raw (Join-Path $repoRoot 'infra/main.parameters.json')|ConvertFrom-Json
@@ -51,10 +50,10 @@ Describe 'Conditional permission and configuration parity' {
     $script:parameters.parameters.primaryArchiveUserCollectionEnabled.value | Should -BeFalse
     $script:bicep | Should -Match 'param primaryArchiveUserCollectionEnabled bool = false'
     $script:bicep | Should -Match 'output PRIMARY_ARCHIVE_USER_COLLECTION_ENABLED'
-    $script:post | Should -Match 'PrimaryArchiveUserCollectionEnabled = \$outputs\.PRIMARY_ARCHIVE_USER_COLLECTION_ENABLED\.value'
+    (Get-Content -Raw (Join-Path $repoRoot 'scripts/DeploymentIntent.ps1')) | Should -Match "PrimaryArchiveUserCollectionEnabled = 'primaryArchiveUserCollectionEnabled'"
     $script:runbook | Should -Match '__PRIMARY_ARCHIVE_USER_COLLECTION_ENABLED__'
     $script:preflight | Should -Match "PrimaryArchiveUserCollectionEnabled = 'false'"
-    $script:preflight | Should -Match "Get-OptionalEnvironmentValue -EnvironmentValues [`$]envValues -Name 'PRIMARY_ARCHIVE_USER_COLLECTION_ENABLED' -Default 'false'"
+    $script:preflight | Should -Match '\$effective\.PrimaryArchiveUserCollectionEnabled -eq ''true'''
   }
 
   It 'binds permission evidence to canonical Git LF UTF-8 content hashes' {

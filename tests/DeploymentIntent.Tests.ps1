@@ -43,7 +43,7 @@ Describe 'Device Cleanup provisioning intent' {
     $target = Get-DeviceCleanupTarget $context $intent.values
   }
 
-  It 'ignores stale azd outputs and only accepts explicit first-run activation inputs' {
+  It 'ignores stale azd outputs for the shipped typed parameters' {
     $environment.DEVICE_DISABLE_ENABLED = 'true'
     $environment.DEVICE_DELETE_ENABLED = 'true'
     $environment.DEVICE_CLEANUP_EFFECTIVE_DEVICE_DISABLE_ENABLED = 'true'
@@ -53,7 +53,7 @@ Describe 'Device Cleanup provisioning intent' {
     $intent = Resolve-DeviceCleanupParameters $files.definitions $configured $environment
     foreach ($name in $DeviceCleanupSettings.Keys) {
       $intent.values[$name] | Should -Be $files.definitions[$name].defaultValue
-      $intent.sources[$name] | Should -Be 'arm-default'
+      $intent.sources[$name] | Should -Be 'parameter-file'
     }
     (Get-DeviceCleanupTarget $context $intent.values).automationAccount | Should -Be $target.automationAccount
   }
@@ -64,7 +64,6 @@ Describe 'Device Cleanup provisioning intent' {
   ) {
     $configured.disableEnabled = @{ value = $Literal }
     $configured.deleteEnabled = @{ value = $Literal }
-    $environment.DEVICE_CLEANUP_SET_DEVICE_DISABLE_ENABLED = $Divergent
     $intent = Resolve-DeviceCleanupParameters $files.definitions $configured $environment
     $intent.values.disableEnabled | Should -BeOfType ([bool])
     $intent.values.disableEnabled | Should -Be $Literal
@@ -77,14 +76,10 @@ Describe 'Device Cleanup provisioning intent' {
     { Assert-DeviceCleanupArmOutputs $outputs $context $target $intent fingerprint test-deployment } | Should -Throw '*DEVICE_DISABLE_ENABLED*'
   }
 
-  It 'handles only shipped azd mappings and rejects malformed or ambiguous parameters' {
+  It 'rejects unbound write requests and malformed typed inputs' {
     $environment.DEVICE_CLEANUP_SET_DEVICE_DISABLE_ENABLED = 'true'
-    $environment.DEVICE_CLEANUP_SET_INTUNE_CHECKIN_ATTRIBUTE_NUMBER = '8'
-    $intent = Resolve-DeviceCleanupParameters $files.definitions $configured $environment
-    $intent.values.disableEnabled | Should -BeTrue
-    $intent.values.intuneCheckInExtensionAttributeNumber | Should -Be 8
-    $environment.DEVICE_CLEANUP_SET_DEFENDER_CHECKIN_ATTRIBUTE_NUMBER = '8'
-    { Resolve-DeviceCleanupParameters $files.definitions $configured $environment } | Should -Throw '*different extension attribute slots*'
+    { Resolve-DeviceCleanupParameters $files.definitions $configured $environment } | Should -Throw '*Unbound setting*'
+    $environment.Remove('DEVICE_CLEANUP_SET_DEVICE_DISABLE_ENABLED')
     foreach ($bad in @(@{ value = 'true' }, @{ value = '${DEVICE_DISABLE_ENABLED}' }, $null, @{ value = @($true) })) {
       $configured.disableEnabled = $bad
       { Resolve-DeviceCleanupParameters $files.definitions $configured $environment } | Should -Throw "*'disableEnabled'*"
@@ -107,33 +102,19 @@ Describe 'Device Cleanup provisioning intent' {
     $target.vaultId | Should -BeLike '*/resourceGroups/custom-rg/providers/Microsoft.KeyVault/vaults/custom-vault'
   }
 
-  It 'invalidates approval when the account, Azure target, write intent or resolved group changes' {
-    $groups = [ordered]@{ recovery = @{ id = 'a'; name = 'Recovery A' } }
-    $plan = Get-DeviceCleanupPlan $context $intent $target $groups
-    { Assert-DeviceCleanupApproval $plan $plan.approval } | Should -Not -Throw
-    $plan.approval | Should -BeExactly "$($plan.fingerprint):$($context.tenantId):$($context.subscriptionId):$($context.principalId):test:eastus:rg-test"
-    $groups.recovery.id = 'b'
-    $changed = Get-DeviceCleanupPlan $context $intent $target $groups
-    { Assert-DeviceCleanupApproval $changed $plan.approval } | Should -Throw '*changed plan*'
-    $groups.recovery.id = 'a'
-    $target.resourceGroup = 'other'
-    (Get-DeviceCleanupPlan $context $intent $target $groups).fingerprint | Should -Not -Be $plan.fingerprint
-    $target.resourceGroup = 'rg-test'
-    $intent.values.disableEnabled = $true
-    (Get-DeviceCleanupPlan $context $intent $target $groups).fingerprint | Should -Not -Be $plan.fingerprint
-  }
-
-  It 'gates all root ARM resources on the exact approved azd deployment scope' {
-    $template.variables.approvedScope | Should -Match "tenant\(\).tenantId, subscription\(\).subscriptionId, parameters\('provisioningPrincipalId'\), parameters\('environmentName'\), parameters\('location'\), variables\('rgName'\)"
+  It 'gates ARM on the reviewed scope and skips existing resources' {
     $template.resources.Count | Should -Be 2
-    foreach ($resource in $template.resources) { $resource.condition | Should -BeExactly "[variables('scopeMatches')]" }
-    $template.outputs.DEVICE_CLEANUP_ARM_SCOPE_MATCHED.value | Should -BeExactly "[variables('scopeMatches')]"
+    $template.resources[0].condition | Should -Match 'deployApproved.*existingAssets'
+    $template.resources[1].condition | Should -BeExactly "[variables('deployApproved')]"
+    foreach ($resource in $template.resources[1].properties.template.resources) {
+      $resource.condition | Should -Match 'existingAssets'
+    }
     $files.configured.provisioningPrincipalId.value | Should -BeExactly '${AZURE_PRINCIPAL_ID}'
   }
 
   It 'rejects an ambiguous group or a different explicit object before creating or granting' {
     Mock Invoke-DeviceCleanupAzureRead { @{ value = @(@{ id = 'unexpected' }) } }
-    { Get-DeviceCleanupGroups $intent.values } | Should -Throw '*already in use*'
+    { Get-DeviceCleanupGroups $intent.values } | Should -Throw '*exact owned exclusion group*'
     $intent.values.exclusionDeviceGroupObjectId = 'ec566a08-466a-4288-922b-fd6a4bffc486'
     Mock Invoke-DeviceCleanupAzureRead { @{ id = '7faddaff-3b04-4a31-85fc-384224d43201'; displayName = 'Other'; groupTypes = @(); securityEnabled = $true; mailEnabled = $false } }
     { Get-DeviceCleanupGroups $intent.values } | Should -Throw '*reviewed exclusion group ID*'
@@ -143,33 +124,36 @@ Describe 'Device Cleanup provisioning intent' {
     Mock Invoke-DeviceCleanupAzureRead {
       ,@(@{ name = 'another'; id = '/subscriptions/offline/resourceGroups/another'; location = 'eastus'; tags = @{ 'azd-env-name' = 'test'; purpose = 'device-cleanup' } })
     }
-    { Assert-DeviceCleanupFreshTarget $context $target $intent } | Should -Throw '*target diverges*'
+    { Get-DeviceCleanupInventory $context $intent.values } | Should -Throw '*selection or ownership is ambiguous*'
   }
 
   It 'keeps legacy limits and exclusions as pinned, with link ID from paginated readback' {
     $linkId = "$($target.automationAccountId)/jobSchedules/11111111-1111-1111-1111-111111111111"
     Mock Invoke-DeviceCleanupAzureRead {
-      if ($Arguments[-1] -notlike '*skiptoken*') {
+      if ($Arguments[-1] -match '/jobSchedules\?' -and $Arguments[-1] -notlike '*skiptoken*') {
         return @{ value = @(); nextLink = "https://management.azure.com$($target.automationAccountId)/jobSchedules?api-version=2024-10-23&skiptoken=next" }
       }
-      return @{ value = @(@{
+      $item = @{
         id = $linkId
         properties = @{
           runbook = @{ name = $target.runbook }
           schedule = @{ name = $target.schedule }
           parameters = @{ disableenabled = 'True'; MaxDisableCount = '3'; MaxDeleteCount = '7'; DisableAfterDays = '117'; ExcludedDeviceGroupId = 'ec566a08-466a-4288-922b-fd6a4bffc486' }
         }
-      }) }
+      }
+      if ($Arguments[-1] -like '*skiptoken*') { return @{ value = @($item) } }
+      return $item
     }
-    $readback = Get-DeviceCleanupLinkEvidence (Get-DeviceCleanupScheduleLink $target.automationAccountId $target.runbook $target.schedule)
-    $readback.id | Should -Be $linkId
+    $link = Get-DeviceCleanupScheduleLink $target.automationAccountId $target.runbook $target.schedule
+    $link.id | Should -Be $linkId
+    $readback = $link.properties.parameters
     $readback.DisableEnabled | Should -Be 'True'
     $readback.MaxDisableCount | Should -Be '3'
     $readback.MaxDeleteCount | Should -Be '7'
     $readback.DisableAfterDays | Should -Be '117'
     $readback.ExcludedDeviceGroupId | Should -Be 'ec566a08-466a-4288-922b-fd6a4bffc486'
     $readback.DeleteAfterDays | Should -BeNullOrEmpty
-    Should -Invoke Invoke-DeviceCleanupAzureRead -Times 2 -Exactly
+    Should -Invoke Invoke-DeviceCleanupAzureRead -Times 3 -Exactly
   }
 
   It 'rejects a pinned one-off override even if blank, and rejects competing links' {
@@ -182,20 +166,17 @@ Describe 'Device Cleanup provisioning intent' {
       }
     }
     Mock Invoke-DeviceCleanupAzureRead { @{ value = @($link) } }
-    { Assert-DeviceCleanupNoLink $target } | Should -Throw '*one-off DisableBatchOverrideCount*'
+    { Get-DeviceCleanupScheduleLink $target.automationAccountId $target.runbook $target.schedule } | Should -Throw '*one-off DisableBatchOverrideCount*'
     Mock Invoke-DeviceCleanupAzureRead { @{ value = @($link, $link) } }
-    { Assert-DeviceCleanupNoLink $target } | Should -Throw '*competing Automation links*'
+    { Get-DeviceCleanupScheduleLink $target.automationAccountId $target.runbook $target.schedule } | Should -Throw '*competing Automation links*'
   }
 
   It 'blocks uncertain or changed management locks' {
     Mock Invoke-DeviceCleanupAzureRead { ,@() }
-    { Assert-DeviceCleanupLocks $context $target } | Should -Not -Throw
-    { Assert-DeviceCleanupLocks $context $target -ExpectDeleteLock } | Should -Throw '*management locks differ*'
+    Get-DeviceCleanupLocks $context $target $false | Should -BeFalse
     $inheritedId = "/subscriptions/$($context.subscriptionId)/providers/Microsoft.Authorization/locks/other"
-    Mock Invoke-DeviceCleanupAzureRead { ,@(@{ id = $inheritedId; level = 'ReadOnly' }) } -ParameterFilter { $Arguments -notcontains '--resource-group' }
-    { Assert-DeviceCleanupLocks $context $target } | Should -Throw '*management locks differ*'
-    Mock Invoke-DeviceCleanupAzureRead { throw 'Unable to read locks' }
-    { Assert-DeviceCleanupLocks $context $target } | Should -Throw '*Unable to read locks*'
+    Mock Invoke-DeviceCleanupAzureRead { ,@(@{ id = $inheritedId; level = 'ReadOnly' }) }
+    { Get-DeviceCleanupLocks $context $target $true } | Should -Throw '*Unexpected management lock*'
   }
 
   It 'fails closed when creation readback is missing, replaced, or changes pinned settings' {

@@ -13,7 +13,7 @@ An agent can inspect prerequisites, initialize the template, explain configurati
    ```
 
 4. Use a new environment. Review the first-run defaults and run the offline parameter check before authorizing deployment. [Exact settings and command](configuration.md#review-and-activate)
-5. Run the planning hook and review the exact ARM target, exclusion and recovery groups, extension-attribute slots, thresholds, notification destination, and cleanup behavior. [Plan command and scope-bound approval](configuration.md#review-and-activate)
+5. Run the planning hook and review the exact ARM target, exclusion and recovery groups, extension-attribute slots, thresholds, notification destination, and cleanup behavior. [Preview command and review reference](configuration.md#review-and-activate)
 6. Explicitly authorize `azd up` before the agent runs it. Have a **Global Administrator or Privileged Role Administrator** complete or pre-stage Microsoft Graph app-role consent, then complete normal browser or operating-system authentication for the deployment operator yourself.
 7. Verify the four effective action and slot values on the new schedule link before its first occurrence. Populate the exclusion group, then run `scripts/preflight.ps1` and review the safe job and authoritative portal state.
 8. Authorize enabling device disabling separately and follow the [existing-schedule procedure](configuration.md#existing-deployments). Do not enable deletion until a human recovery drill succeeds.

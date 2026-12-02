@@ -25,3 +25,5 @@ Also parse `infra/main.parameters.json`, validate every relative Markdown link, 
 ## Publication
 
 Before publication, initialize into a fresh directory with the public quickstart, review the prompted values, confirm the post-provision hook uses only administrator tooling, run the safe preflight job, and verify default cleanup behavior. Do not enable deletion for a smoke test.
+
+Regenerate the tracked ARM template with Bicep v0.46.1 using `bicep build infra/main.bicep`. The validation workflow compares the compiled template byte for byte.

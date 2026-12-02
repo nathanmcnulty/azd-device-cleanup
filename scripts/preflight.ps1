@@ -20,25 +20,25 @@ if ($CheckInertPilotParameters) {
     intuneDynamicGroupEnabled = $false
     defenderDynamicGroupEnabled = $false
   }
-  $templateMappings = @{
-    disableEnabled = '${DEVICE_CLEANUP_SET_DEVICE_DISABLE_ENABLED}'
-    deleteEnabled = '${DEVICE_CLEANUP_SET_DEVICE_DELETE_ENABLED}'
-    intuneCheckInExtensionAttributeNumber = '${DEVICE_CLEANUP_SET_INTUNE_CHECKIN_ATTRIBUTE_NUMBER}'
-    defenderCheckInExtensionAttributeNumber = '${DEVICE_CLEANUP_SET_DEFENDER_CHECKIN_ATTRIBUTE_NUMBER}'
+  $writeInputs = @('DEVICE_DISABLE_ENABLED', 'DEVICE_DELETE_ENABLED', 'INTUNE_CHECKIN_ATTRIBUTE_NUMBER', 'DEFENDER_CHECKIN_ATTRIBUTE_NUMBER')
+  foreach ($name in $writeInputs) {
+    if ($null -ne [Environment]::GetEnvironmentVariable("DEVICE_CLEANUP_SET_$name")) {
+      throw "Unbound setting 'DEVICE_CLEANUP_SET_$name' is not supported."
+    }
   }
   foreach ($name in $expected.Keys) {
     $parameter = $template['parameters'][$name]
-    if ($parameter -is [System.Collections.IDictionary]) {
+    if ($parameter -is [System.Collections.IDictionary] -and $parameter.Count -eq 1) {
       $value = $parameter['value']
       $validType = if ($expected[$name] -is [bool]) { $value -is [bool] } else { $value -is [long] -or $value -is [int] }
-      $newEnvironmentDefault = $value -is [string] -and $value -ceq $templateMappings[$name]
-      $noDerivedGroup = $name -in @('intuneDynamicGroupEnabled', 'defenderDynamicGroupEnabled') -and $value -is [bool] -and
-        -not ($template['parameters'][$name.Replace('Enabled', 'Rule')] ?? @{})['value']
-      if (($validType -and $value -eq $expected[$name]) -or $newEnvironmentDefault -or $noDerivedGroup) {
-        continue
-      }
+      if ($validType -and $value -eq $expected[$name]) { continue }
     }
-    throw "Inert pilot requires '$name' to resolve to the safe value $($expected[$name] | ConvertTo-Json -Compress) in infra/main.parameters.json."
+    throw "Inert pilot requires the typed safe value for '$name' in infra/main.parameters.json."
+  }
+  foreach ($name in @('intuneDynamicGroupRule', 'defenderDynamicGroupRule')) {
+    if ($template['parameters'][$name] -and $template['parameters'][$name]['value'] -cne '') {
+      throw "Inert pilot requires an empty '$name'."
+    }
   }
   Write-Output 'Inert pilot parameters verified locally.'
   return
@@ -586,24 +586,35 @@ if ($verifiedAccount.tags.'azd-env-name' -ne $environmentName -or $verifiedAccou
 }
 $link = Get-DeviceCleanupScheduleLink $automationAccountId $runbookName $scheduleName
 if (-not $link) { throw 'The exact schedule link could not be verified. Follow docs/configuration.md#existing-deployments.' }
-$linkEvidence = Get-DeviceCleanupLinkEvidence $link
-Write-Host ('DEVICE_CLEANUP_SCHEDULE ' + ($linkEvidence | ConvertTo-Json -Compress))
 $automationPrincipalId = Get-RequiredEnvironmentValue -EnvironmentValues $envValues -Name 'AUTOMATION_ACCOUNT_PRINCIPAL_ID'
 if ($verifiedAccount.identity.principalId -ne $automationPrincipalId -or $verifiedAccount.identity.tenantId -ne $tenantId) {
   throw 'The Automation account identity does not match the selected deployment.'
 }
 $keyVaultName = Get-RequiredEnvironmentValue -EnvironmentValues $envValues -Name 'DEVICE_ARCHIVE_KEY_VAULT_NAME'
 $deviceArchiveRetentionInDays = Get-OptionalEnvironmentValue -EnvironmentValues $envValues -Name 'DEVICE_ARCHIVE_RETENTION_IN_DAYS'
-$advancedHuntingEnabled = ConvertTo-BooleanValue -Name 'ADVANCED_HUNTING_ENABLED' -Value (Get-RequiredEnvironmentValue -EnvironmentValues $envValues -Name 'ADVANCED_HUNTING_ENABLED')
+$target = @{
+  vault = $keyVaultName; environment = $environmentName; resourceGroup = $resourceGroupName
+  automationAccount = $automationAccountName; runbook = $runbookName
+}
+$context = @{ subscriptionId = $subscriptionId }
+$published = Get-DeviceCleanupRunbookContent $context "$automationAccountId/runbooks/$runbookName/content"
+$defaults = Get-DeviceCleanupLiteralDefaults $published
+$effective = Resolve-DeviceCleanupScheduledArguments $link.properties.parameters $defaults $context $target
+$linkEvidence = [ordered]@{ id = $link.id }
+foreach ($name in @($DeviceCleanupJobInputs.Keys) + @('ExcludedDeviceGroupId')) {
+  $linkEvidence[$name] = $effective[$name]
+}
+Write-Host ('DEVICE_CLEANUP_SCHEDULE ' + ($linkEvidence | ConvertTo-Json -Compress))
+$advancedHuntingEnabled = $effective.AdvancedHuntingEnabled -eq 'true'
 $intuneDynamicGroupEnabled = ConvertTo-BooleanValue -Name 'INTUNE_DYNAMIC_GROUP_ENABLED' -Value (Get-RequiredEnvironmentValue -EnvironmentValues $envValues -Name 'INTUNE_DYNAMIC_GROUP_ENABLED')
 $defenderDynamicGroupEnabled = ConvertTo-BooleanValue -Name 'DEFENDER_DYNAMIC_GROUP_ENABLED' -Value (Get-RequiredEnvironmentValue -EnvironmentValues $envValues -Name 'DEFENDER_DYNAMIC_GROUP_ENABLED')
-$intuneCheckInAttributeNumber = [int](Get-RequiredEnvironmentValue -EnvironmentValues $envValues -Name 'INTUNE_CHECKIN_ATTRIBUTE_NUMBER')
-$primaryArchiveUserCollectionEnabled = ConvertTo-BooleanValue -Name 'PRIMARY_ARCHIVE_USER_COLLECTION_ENABLED' -Value (Get-OptionalEnvironmentValue -EnvironmentValues $envValues -Name 'PRIMARY_ARCHIVE_USER_COLLECTION_ENABLED' -Default 'false')
-$defenderCheckInAttributeNumber = [int](Get-RequiredEnvironmentValue -EnvironmentValues $envValues -Name 'DEFENDER_CHECKIN_ATTRIBUTE_NUMBER')
-$logicAppNotificationsEnabled = ConvertTo-BooleanValue -Name 'LOGIC_APP_NOTIFICATIONS_ENABLED' -Value (Get-RequiredEnvironmentValue -EnvironmentValues $envValues -Name 'LOGIC_APP_NOTIFICATIONS_ENABLED')
+$intuneCheckInAttributeNumber = [int] $effective.IntuneCheckInAttributeNumber
+$primaryArchiveUserCollectionEnabled = $effective.PrimaryArchiveUserCollectionEnabled -eq 'true'
+$defenderCheckInAttributeNumber = [int] $effective.DefenderCheckInAttributeNumber
+$logicAppNotificationsEnabled = $effective.NotificationsEnabled -eq 'true'
 $logicAppNotificationWorkflowName = Get-OptionalEnvironmentValue -EnvironmentValues $envValues -Name 'LOGIC_APP_NOTIFICATION_WORKFLOW_NAME'
 $enableDeleteLock = ConvertTo-BooleanValue -Name 'ENABLE_DELETE_LOCK' -Value (Get-RequiredEnvironmentValue -EnvironmentValues $envValues -Name 'ENABLE_DELETE_LOCK')
-$exclusionGroupObjectId = Get-OptionalEnvironmentValue -EnvironmentValues $envValues -Name 'EXCLUSION_DEVICE_GROUP_OBJECT_ID'
+$exclusionGroupObjectId = $effective.ExcludedDeviceGroupId
 $exclusionGroupName = Get-OptionalEnvironmentValue -EnvironmentValues $envValues -Name 'EXCLUSION_DEVICE_GROUP_NAME'
 $recoveryGroupObjectId = Get-OptionalEnvironmentValue -EnvironmentValues $envValues -Name 'RECOVERY_GROUP_OBJECT_ID'
 $recoveryGroupName = Get-OptionalEnvironmentValue -EnvironmentValues $envValues -Name 'RECOVERY_GROUP_NAME' -Default (Get-DefaultRecoveryGroupName)
@@ -615,10 +626,10 @@ $defenderDynamicGroupRule = Get-OptionalEnvironmentValue -EnvironmentValues $env
 Connect-AzPowerShellFromCli -SubscriptionId $subscriptionId -TenantId $tenantId
 
 $graphSp = Get-ServicePrincipalInfo -AppId '00000003-0000-0000-c000-000000000000'
-$defenderSp = Get-ServicePrincipalInfo -AppId 'fc780465-2017-40d4-a0c5-307022471b92'
 $requiredGraphRoles = @(Get-RequiredGraphPermissionNames -IntuneCheckInAttributeNumber $intuneCheckInAttributeNumber -PrimaryArchiveUserCollectionEnabled $primaryArchiveUserCollectionEnabled -AdvancedHuntingEnabled $advancedHuntingEnabled)
 Assert-AppRoleAssignments -PrincipalId $automationPrincipalId -ResourceServicePrincipal $graphSp -RequiredRoles $requiredGraphRoles
 if ($defenderCheckInAttributeNumber -gt 0) {
+  $defenderSp = Get-ServicePrincipalInfo -AppId 'fc780465-2017-40d4-a0c5-307022471b92'
   Assert-AppRoleAssignments -PrincipalId $automationPrincipalId -ResourceServicePrincipal $defenderSp -RequiredRoles @(
     'Machine.Read.All'
   )
@@ -647,14 +658,6 @@ if ($runbook.State -ne 'Published') {
   throw "Runbook '$runbookName' is not published. Current state: $($runbook.State)"
 }
 
-if ($link.properties.parameters.ContainsKey('ExcludedDeviceGroupId')) {
-  $pinnedExclusion = $link.properties.parameters.ExcludedDeviceGroupId
-  if ($pinnedExclusion -isnot [string] -or $pinnedExclusion -notmatch '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' -or
-      ($exclusionGroupObjectId -and $exclusionGroupObjectId -ne $pinnedExclusion)) {
-    throw 'The pinned exclusion group is invalid or differs from the configured group. Inspect the scheduled argument before validation.'
-  }
-  $exclusionGroupObjectId = $pinnedExclusion
-}
 $exclusionGroup = Resolve-ExclusionGroup -EnvironmentName $environmentName -ConfiguredGroupId $exclusionGroupObjectId -ConfiguredGroupName $exclusionGroupName
 if (-not $exclusionGroup.securityEnabled -or $exclusionGroup.mailEnabled) {
   throw "Exclusion group '$($exclusionGroup.displayName)' is not a security-only Microsoft Entra group."

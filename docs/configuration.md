@@ -37,10 +37,10 @@ The default deployment wires these settings into the published runbook:
 | `intuneCheckInExtensionAttributeNumber` | `0` | Device extensionAttribute slot for Intune check-in state; set `0` to disable |
 | `primaryArchiveUserCollectionEnabled` | `false` | Collect the bounded Intune primary-user relationship only for an archive-producing delete candidate |
 | `defenderCheckInExtensionAttributeNumber` | `0` | Device extensionAttribute slot for Defender check-in state from the Defender machines API; set `0` to disable that source |
-| `intuneDynamicGroupEnabled` | `true` | Create a group when an Intune slot or an explicit rule is configured |
+| `intuneDynamicGroupEnabled` | `false` | Create a group when an Intune slot or an explicit rule is configured |
 | `intuneDynamicGroupName` | empty | Optional display name override for the Intune dynamic group |
 | `intuneDynamicGroupRule` | empty | Optional membership rule override for the Intune dynamic group |
-| `defenderDynamicGroupEnabled` | `true` | Create a group when a Defender slot or an explicit rule is configured |
+| `defenderDynamicGroupEnabled` | `false` | Create a group when a Defender slot or an explicit rule is configured |
 | `defenderDynamicGroupName` | empty | Optional display name override for the Defender dynamic group |
 | `defenderDynamicGroupRule` | empty | Optional membership rule override for the Defender dynamic group |
 | `advancedHuntingEnabled` | `true` | Enable optional Microsoft Graph security advanced hunting for supplemental Defender state and heartbeat signals |
@@ -50,9 +50,7 @@ The default deployment wires these settings into the published runbook:
 
 The scheduled job never supplies `DisableBatchOverrideCount`. If an authorized operator reviews an above-limit candidate batch and chooses to run it once, start a manual Automation job with `DisableBatchOverrideCount` equal to that run's exact disable candidate count. A mismatch, a stale override on a within-limit run, or a non-positive `maxDisableCount` fails before any disable/delete action. A dry run with `disableEnabled=false` can still report a larger candidate count without using an override.
 
-For environments created before `PRIMARY_ARCHIVE_USER_COLLECTION_ENABLED` was emitted, post-provision and preflight treat the missing value as `false`. Supplying an invalid non-boolean value still fails closed.
-
-Most settings are literals in `infra/main.parameters.json`. For the four device-write settings, use the shipped parameter mappings or supply typed JSON literals. A literal takes precedence, including `false` and `0`. A mapped setting uses only its explicit `DEVICE_CLEANUP_SET_*` input or the inert ARM default. Deployment output variables cannot activate a fresh schedule.
+The four device-write settings are typed JSON literals. A new or unlinked inert installation requires `false` for both flags and `0` for both slots. Both dynamic-group switches must be false and both custom rules empty. The hooks reject explicit write requests for an unlinked installation, including old `DEVICE_CLEANUP_SET_*` inputs. Saved azd outputs have no effect on those inputs.
 
 ## Exclusion security group
 
@@ -72,15 +70,13 @@ Add excluded devices directly to that group. The runbook reads the group's direc
 
 ## Review and activate
 
-Use a new environment for candidate review. The optional offline check verifies the shipped first-run mappings or explicit inert literals. It reads the parameter file only. Review the effective plan separately because the check cannot see environment inputs or existing schedules.
+For a new environment, check the typed inert parameters locally.
 
 ```powershell
 pwsh -NoProfile -File scripts/preflight.ps1 -CheckInertPilotParameters
 ```
 
-After provisioning, verify the schedule link has `DisableEnabled=false`, `DeleteEnabled=false`, `IntuneCheckInAttributeNumber=0` and `DefenderCheckInAttributeNumber=0`. Populate the assigned exclusion group with direct device members. Run `scripts/preflight.ps1` and review the safe job output, including the candidate counts, candidate targets, exclusions and available heartbeat sources. Its overrides apply to that single job. Review notification routing separately.
-
-After selecting a fresh azd environment and authenticating azd and Azure CLI as the same operator, set the subscription and ARM location. Run the read-only hook to produce the plan. The first call exits with the approval instruction after printing the plan.
+Use the same cached azd and Azure CLI operator in the exact subscription and tenant. Set the subscription and location in the azd environment before the read-only preview. The preview command exits with approval instructions when the review reference is absent or has changed.
 
 ```powershell
 azd env set AZURE_SUBSCRIPTION_ID <subscription-id> -e <environment>
@@ -88,35 +84,41 @@ azd env set AZURE_LOCATION <arm-location> -e <environment>
 azd hooks run preprovision -e <environment>
 ```
 
-Review the account, tenant, subscription, resource IDs, groups, thresholds, batch limits, lock, and the four write settings. To authorize the exact plan, copy its `plan.approval` value into the selected environment and run provisioning.
+Review the account, tenant, subscription, resource IDs, permissions, thresholds, caps, cadence, and exclusion and recovery groups in `DEVICE_CLEANUP_PREVIEW`. After explicit authorization, set its `reviewReference` and run the ordinary azd workflow without changing the target or disabling hooks.
 
 ```powershell
-azd env set DEVICE_CLEANUP_APPROVED_PLAN <plan-approval-value> -e <environment>
+azd env set DEVICE_CLEANUP_APPROVED_PLAN <review-reference> -e <environment>
 azd up -e <environment>
 ```
 
-A changed target, setting, group, template, or runbook requires a new review. For a fresh deployment with separately approved action or enrichment settings, set the relevant inputs before planning.
+`azd provision -e <environment>` uses the same hooks. Repeat the preview when the reviewed evidence changes. A review reference identifies the observed settings and scope. Authorization comes from the administrator and the authenticated Azure and tenant roles.
 
-| Input | Inert | Explicit activation |
-| --- | --- | --- |
-| `DEVICE_CLEANUP_SET_DEVICE_DISABLE_ENABLED` | `false` | `true` after candidate and exclusion review |
-| `DEVICE_CLEANUP_SET_DEVICE_DELETE_ENABLED` | `false` | `true` only with explicit approval after a successful human recovery drill |
-| `DEVICE_CLEANUP_SET_INTUNE_CHECKIN_ATTRIBUTE_NUMBER` | `0` | Reviewed slot from `1` to `15` |
-| `DEVICE_CLEANUP_SET_DEFENDER_CHECKIN_ATTRIBUTE_NUMBER` | `0` | Reviewed slot from `1` to `15` |
+After the first deployment, verify the exact link pins both action flags false and both attribute slots zero. Add direct device members to the exclusion group and run `scripts/preflight.ps1`. Review the safe job output, candidate counts, exclusions and heartbeat sources. The preflight job supplies its own inert overrides.
 
-For a previously created recovery group, specify its exact reviewed object ID and clear the default name or match the existing display name. The hook requires unused names for newly created groups and never adopts a same-name group.
+To reuse an assigned Entra group across environments, configure its reviewed object ID and match its display name or clear the name. Repair can also reuse a unique, verifiably owned same-name group for the selected environment.
 
 ## Existing deployments
 
-The provision hooks support fresh deployments only. They stop before ARM provisioning when they find an existing or partial target or a target with ambiguous ownership. When the exact existing link can be read, the blocked plan reports its ID and pinned settings, including any custom limits, thresholds, and exclusion ID. A missing pin means the effective value is unresolved by link readback. Inspect the exact published runbook in that case. The hooks leave every existing link and its parameters intact.
+Use the same preview and `azd up` or `azd provision` sequence. Retain the existing environment, location, resource group, runbook and schedule settings. The hook identifies legacy resource names from the exact owned group and checks the live managed identity. Specify retained custom names and group settings when discovery is ambiguous. ARM skips existing assets, including the schedule, preserving its cadence and enabled state.
 
-For activation, deactivation, a change to pinned settings, or partial recovery, use a separately authorized maintenance window. Resolve the exact resource group, Automation account, runbook, schedule, job link, Entra group IDs, and applicable locks. Export the complete linked argument map and establish the published defaults for any missing pins. Exclude other writers, pause scheduling under separate authorization, and allow queued and running jobs to finish before changing anything. Confirm the lock posture and arrange a tested recovery procedure before applying an approved change. Read the link and exact parameters back before resuming. Keep the previous limits and exclusion unless the administrator expressly changes them. Clear any scheduled one-off `DisableBatchOverrideCount` through that separate procedure.
+For an exact existing association, the hooks inspect the full paginated collection and compare the selected link with a read by ID. Pins, omitted arguments and the worker setting stay on that link. The hook derives omitted arguments from literal defaults in the exact published runbook and preserves those defaults. It leaves an already-matching published version in place. An unrecognized runbook revision, independent draft, competing association or any scheduled `DisableBatchOverrideCount` requires operator inspection. Existing conditional grants and groups are preserved. The hook ensures missing roles required by the effective schedule. Set retained dynamic-group options explicitly to repair a missing conditional group.
 
-If fresh provisioning partially fails, inspect what ARM and post-provision already created. If link creation returned an uncertain result, read the Azure link collection and reconcile it under that same maintenance procedure. Neither removing a lock nor resetting local azd values makes a rerun safe. Serialize fresh provisioning for a given target and keep other writers out during the operation. Automation does not expose an atomic check-and-replace operation for an existing association.
+An interrupted inert installation can be rerun after a new preview. The resource group carries an inert-installation marker established when ARM creates it. The hooks verify ownership, live identity, any available runbook defaults, and the absence of a conflicting association. They reuse verified groups and grants and complete the remaining steps. Link creation uses one target-derived ID. After an uncertain PUT, the hook reads that ID and checks the paginated collection for competitors. If the state remains uncertain, inspect the exact ID, refresh the preview and resolve the uncertainty before retrying. A missing legacy link without retained inert evidence requires separate authorization and the prior link, pins, published defaults and cadence to restore active behavior. Treat a missing marker as missing evidence.
+
+Use one writer per target across azd, the portal, CI and API clients. Reads before and after a mutation reduce the race window. ARM and Automation do not provide a transaction spanning inventory, publication and association creation. A competing writer can still change state between the last check and the write.
+
+### Controlled schedule maintenance
+
+Use a separately authorized window for activation, deactivation, pin or default changes, cadence changes, or active-link restoration.
+
+1. Record the exact environment, Azure resource IDs, Automation schedule and link, every pin and omission, effective published defaults, worker, cadence, groups, assignments and locks. Keep any secret-bearing material out of logs and review records. Obtain specific approval for device writes. Keep deletion off until a human recovery drill succeeds.
+2. Pause the schedule and prevent other writers and manual starts. Drain queued and running jobs. Record the prior enablement state for restoration.
+3. Before enabling lifecycle actions or attribute writes, retire the resource group's `device-cleanup-inert-install` marker so a future missing association requires active recovery evidence. Apply only the approved settings. Never place a one-off batch override on the schedule. If a separately authorized change requires lock removal, resolve the exact lock and restore it before resuming.
+4. Read back the exact association, pins and omissions, resulting defaults, exclusions, thresholds, caps, cadence, grants and lock. Run an inert validation job. Resume only after these checks. On a failed change, keep the schedule paused while restoring the recorded configuration and validating it.
 
 ## CLI evidence
 
-`DEVICE_CLEANUP_PLAN` contains the target, proposed effects, settings and sources, group targets, and both the fingerprint and its scope-bound approval value for a fresh plan. ARM checks the approval scope against the azd principal and deployment target before creating resources. The post-provision hook rederives that plan, reads the named ARM deployment and the live resource IDs, and checks the actual ARM outputs before granting permissions or making updates. Its `DEVICE_CLEANUP_APPLIED` record reports the link ID, action flags, slots, limits, thresholds, and exclusion group from the Automation readback. Preflight also prints the verified link pins as `DEVICE_CLEANUP_SCHEDULE`. The records exclude credentials, callback URLs and archive data.
+Both hook wrappers emit the same schema-versioned `DEVICE_CLEANUP_PREVIEW` and warning. The preview reports the target, effective settings and their sources, published defaults, group targets, planned permissions, lock and cadence. After ARM, the hook rereads the named successful deployment, checks actual outputs against the requested ARM inputs and inspects live resources before making further changes. Preflight reports the effective link values as `DEVICE_CLEANUP_SCHEDULE`. These records exclude credentials, webhook URLs and archive data.
 
 ## Notification destination
 

@@ -60,16 +60,16 @@
       "value": ""
     },
     "disableEnabled": {
-      "value": "${DEVICE_CLEANUP_SET_DEVICE_DISABLE_ENABLED}"
+      "value": false
     },
     "deleteEnabled": {
-      "value": "${DEVICE_CLEANUP_SET_DEVICE_DELETE_ENABLED}"
+      "value": false
     },
     "defenderCheckInExtensionAttributeNumber": {
-      "value": "${DEVICE_CLEANUP_SET_DEFENDER_CHECKIN_ATTRIBUTE_NUMBER}"
+      "value": 0
     },
     "defenderDynamicGroupEnabled": {
-      "value": true
+      "value": false
     },
     "defenderDynamicGroupName": {
       "value": ""
@@ -81,13 +81,13 @@
       "value": true
     },
     "intuneCheckInExtensionAttributeNumber": {
-      "value": "${DEVICE_CLEANUP_SET_INTUNE_CHECKIN_ATTRIBUTE_NUMBER}"
+      "value": 0
     },
     "primaryArchiveUserCollectionEnabled": {
       "value": false
     },
     "intuneDynamicGroupEnabled": {
-      "value": true
+      "value": false
     },
     "intuneDynamicGroupName": {
       "value": ""

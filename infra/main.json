@@ -5,7 +5,7 @@
     "_generator": {
       "name": "bicep",
       "version": "0.46.1.21595",
-      "templateHash": "16382840653192614306"
+      "templateHash": "16448042326451808267"
     }
   },
   "parameters": {
@@ -245,7 +245,7 @@
     },
     "intuneDynamicGroupEnabled": {
       "type": "bool",
-      "defaultValue": true,
+      "defaultValue": false,
       "metadata": {
         "description": "Create or update a Microsoft Entra dynamic device group for the Intune check-in attribute."
       }
@@ -266,7 +266,7 @@
     },
     "defenderDynamicGroupEnabled": {
       "type": "bool",
-      "defaultValue": true,
+      "defaultValue": false,
       "metadata": {
         "description": "Create or update a Microsoft Entra dynamic device group for the Defender for Endpoint check-in attribute."
       }
@@ -326,8 +326,9 @@
     },
     "reviewedPlan": {
       "type": "string",
+      "defaultValue": "",
       "metadata": {
-        "description": "Approval token for the reviewed fresh deployment plan and scope."
+        "description": "Reviewed scope and inventory supplied through azd. The preprovision hook verifies the preview reference."
       }
     },
     "provisioningPrincipalId": {
@@ -338,27 +339,29 @@
     }
   },
   "variables": {
-    "resourceToken": "[replace(guid(toLower(subscription().subscriptionId), parameters('environmentName'), parameters('location')), '-', '')]",
     "tags": {
       "azd-env-name": "[parameters('environmentName')]",
       "environment": "[parameters('environmentName')]",
       "managed-by": "azd",
       "purpose": "device-cleanup",
       "workload": "device-cleanup",
-      "device-cleanup-plan": "[split(parameters('reviewedPlan'), ':')[0]]",
+      "device-cleanup-inert-install": "1",
       "device-cleanup-deployment": "[deployment().name]"
     },
     "rgName": "[if(empty(parameters('resourceGroupName')), format('rg-{0}', parameters('environmentName')), parameters('resourceGroupName'))]",
-    "automationName": "[if(empty(parameters('automationAccountName')), format('aa-{0}', take(variables('resourceToken'), 20)), parameters('automationAccountName'))]",
-    "vaultName": "[if(empty(parameters('keyVaultName')), format('kv-{0}', take(variables('resourceToken'), 21)), parameters('keyVaultName'))]",
-    "logicAppWorkflowName": "[if(empty(parameters('logicAppNotificationWorkflowName')), format('la-{0}-cleanup', take(variables('resourceToken'), 20)), parameters('logicAppNotificationWorkflowName'))]",
-    "approvedScope": "[format('{0}:{1}:{2}:{3}:{4}:{5}', tenant().tenantId, subscription().subscriptionId, parameters('provisioningPrincipalId'), parameters('environmentName'), parameters('location'), variables('rgName'))]",
-    "approvedPlanParts": "[split(parameters('reviewedPlan'), ':')]",
-    "scopeMatches": "[and(and(equals(length(variables('approvedPlanParts')), 7), equals(length(variables('approvedPlanParts')[0]), 64)), endsWith(parameters('reviewedPlan'), format(':{0}', variables('approvedScope'))))]"
+    "planParts": "[split(format('{0}::::::::::', parameters('reviewedPlan')), ':')]",
+    "automationName": "[variables('planParts')[7]]",
+    "vaultName": "[variables('planParts')[8]]",
+    "workflowName": "[variables('planParts')[9]]",
+    "existingAssets": "[variables('planParts')[10]]",
+    "scopeMatches": "[and(and(and(and(and(and(not(empty(parameters('reviewedPlan'))), equals(variables('planParts')[1], tenant().tenantId)), equals(variables('planParts')[2], subscription().subscriptionId)), equals(variables('planParts')[3], parameters('provisioningPrincipalId'))), equals(variables('planParts')[4], parameters('environmentName'))), equals(variables('planParts')[5], parameters('location'))), equals(variables('planParts')[6], variables('rgName')))]",
+    "namesMatch": "[and(and(or(empty(parameters('automationAccountName')), equals(parameters('automationAccountName'), variables('automationName'))), or(empty(parameters('keyVaultName')), equals(parameters('keyVaultName'), variables('vaultName')))), or(or(not(parameters('logicAppNotificationsEnabled')), empty(parameters('logicAppNotificationWorkflowName'))), equals(parameters('logicAppNotificationWorkflowName'), variables('workflowName'))))]",
+    "inertInputs": "[and(and(and(and(and(and(and(not(parameters('disableEnabled')), not(parameters('deleteEnabled'))), equals(parameters('intuneCheckInExtensionAttributeNumber'), 0)), equals(parameters('defenderCheckInExtensionAttributeNumber'), 0)), not(parameters('intuneDynamicGroupEnabled'))), not(parameters('defenderDynamicGroupEnabled'))), empty(parameters('intuneDynamicGroupRule'))), empty(parameters('defenderDynamicGroupRule')))]",
+    "deployApproved": "[and(and(variables('scopeMatches'), variables('namesMatch')), or(contains(variables('existingAssets'), 'l'), variables('inertInputs')))]"
   },
   "resources": [
     {
-      "condition": "[variables('scopeMatches')]",
+      "condition": "[and(variables('deployApproved'), not(contains(variables('existingAssets'), 'g')))]",
       "type": "Microsoft.Resources/resourceGroups",
       "apiVersion": "2024-03-01",
       "name": "[variables('rgName')]",
@@ -366,7 +369,7 @@
       "tags": "[variables('tags')]"
     },
     {
-      "condition": "[variables('scopeMatches')]",
+      "condition": "[variables('deployApproved')]",
       "type": "Microsoft.Resources/deployments",
       "apiVersion": "2025-04-01",
       "name": "device-cleanup-resources",
@@ -377,6 +380,9 @@
         },
         "mode": "Incremental",
         "parameters": {
+          "existingAssets": {
+            "value": "[variables('existingAssets')]"
+          },
           "automationAccountName": {
             "value": "[variables('automationName')]"
           },
@@ -408,7 +414,7 @@
             "value": "[parameters('logicAppNotificationWebhookUrl')]"
           },
           "logicAppNotificationWorkflowName": {
-            "value": "[variables('logicAppWorkflowName')]"
+            "value": "[variables('workflowName')]"
           },
           "logicAppNotificationsEnabled": {
             "value": "[parameters('logicAppNotificationsEnabled')]"
@@ -433,10 +439,13 @@
             "_generator": {
               "name": "bicep",
               "version": "0.46.1.21595",
-              "templateHash": "10263544045334171476"
+              "templateHash": "16342049648043635048"
             }
           },
           "parameters": {
+            "existingAssets": {
+              "type": "string"
+            },
             "automationAccountName": {
               "type": "string",
               "metadata": {
@@ -546,6 +555,7 @@
           },
           "resources": [
             {
+              "condition": "[not(contains(parameters('existingAssets'), 'v'))]",
               "type": "Microsoft.KeyVault/vaults",
               "apiVersion": "2023-07-01",
               "name": "[parameters('keyVaultName')]",
@@ -567,6 +577,7 @@
               }
             },
             {
+              "condition": "[not(contains(parameters('existingAssets'), 'a'))]",
               "type": "Microsoft.Automation/automationAccounts",
               "apiVersion": "2024-10-23",
               "name": "[parameters('automationAccountName')]",
@@ -587,6 +598,7 @@
               }
             },
             {
+              "condition": "[not(contains(parameters('existingAssets'), 't'))]",
               "type": "Microsoft.Automation/automationAccounts/runtimeEnvironments",
               "apiVersion": "2024-10-23",
               "name": "[format('{0}/{1}', parameters('automationAccountName'), parameters('automationRuntimeEnvironmentName'))]",
@@ -604,6 +616,7 @@
               ]
             },
             {
+              "condition": "[not(contains(parameters('existingAssets'), 'r'))]",
               "type": "Microsoft.Automation/automationAccounts/runbooks",
               "apiVersion": "2024-10-23",
               "name": "[format('{0}/{1}', parameters('automationAccountName'), parameters('automationRunbookName'))]",
@@ -623,6 +636,7 @@
               ]
             },
             {
+              "condition": "[not(contains(parameters('existingAssets'), 's'))]",
               "type": "Microsoft.Automation/automationAccounts/schedules",
               "apiVersion": "2024-10-23",
               "name": "[format('{0}/{1}', parameters('automationAccountName'), parameters('automationScheduleName'))]",
@@ -638,7 +652,7 @@
               ]
             },
             {
-              "condition": "[parameters('logicAppNotificationsEnabled')]",
+              "condition": "[and(parameters('logicAppNotificationsEnabled'), not(contains(parameters('existingAssets'), 'w')))]",
               "type": "Microsoft.Logic/workflows",
               "apiVersion": "2019-05-01",
               "name": "[parameters('logicAppNotificationWorkflowName')]",
@@ -771,7 +785,7 @@
             },
             "AUTOMATION_ACCOUNT_PRINCIPAL_ID": {
               "type": "string",
-              "value": "[reference(resourceId('Microsoft.Automation/automationAccounts', parameters('automationAccountName')), '2024-10-23', 'full').identity.principalId]"
+              "value": "[if(contains(parameters('existingAssets'), 'a'), reference(resourceId('Microsoft.Automation/automationAccounts', parameters('automationAccountName')), '2024-10-23', 'full').identity.principalId, reference(resourceId('Microsoft.Automation/automationAccounts', parameters('automationAccountName')), '2024-10-23', 'full').identity.principalId)]"
             },
             "AUTOMATION_RUNBOOK_NAME": {
               "type": "string",
@@ -812,11 +826,11 @@
     },
     "DEVICE_CLEANUP_REVIEWED_PLAN": {
       "type": "string",
-      "value": "[variables('approvedPlanParts')[0]]"
+      "value": "[parameters('reviewedPlan')]"
     },
     "DEVICE_CLEANUP_ARM_SCOPE_MATCHED": {
       "type": "bool",
-      "value": "[variables('scopeMatches')]"
+      "value": "[variables('deployApproved')]"
     },
     "DEVICE_CLEANUP_PROVISIONING_PRINCIPAL_ID": {
       "type": "string",
@@ -844,23 +858,23 @@
     },
     "AUTOMATION_ACCOUNT_NAME": {
       "type": "string",
-      "value": "[if(variables('scopeMatches'), reference(extensionResourceId(format('/subscriptions/{0}/resourceGroups/{1}', subscription().subscriptionId, variables('rgName')), 'Microsoft.Resources/deployments', 'device-cleanup-resources'), '2025-04-01').outputs.AUTOMATION_ACCOUNT_NAME.value, '')]"
+      "value": "[if(variables('deployApproved'), reference(extensionResourceId(format('/subscriptions/{0}/resourceGroups/{1}', subscription().subscriptionId, variables('rgName')), 'Microsoft.Resources/deployments', 'device-cleanup-resources'), '2025-04-01').outputs.AUTOMATION_ACCOUNT_NAME.value, '')]"
     },
     "AUTOMATION_ACCOUNT_PRINCIPAL_ID": {
       "type": "string",
-      "value": "[if(variables('scopeMatches'), reference(extensionResourceId(format('/subscriptions/{0}/resourceGroups/{1}', subscription().subscriptionId, variables('rgName')), 'Microsoft.Resources/deployments', 'device-cleanup-resources'), '2025-04-01').outputs.AUTOMATION_ACCOUNT_PRINCIPAL_ID.value, '')]"
+      "value": "[if(variables('deployApproved'), reference(extensionResourceId(format('/subscriptions/{0}/resourceGroups/{1}', subscription().subscriptionId, variables('rgName')), 'Microsoft.Resources/deployments', 'device-cleanup-resources'), '2025-04-01').outputs.AUTOMATION_ACCOUNT_PRINCIPAL_ID.value, '')]"
     },
     "AUTOMATION_RUNBOOK_NAME": {
       "type": "string",
-      "value": "[if(variables('scopeMatches'), reference(extensionResourceId(format('/subscriptions/{0}/resourceGroups/{1}', subscription().subscriptionId, variables('rgName')), 'Microsoft.Resources/deployments', 'device-cleanup-resources'), '2025-04-01').outputs.AUTOMATION_RUNBOOK_NAME.value, '')]"
+      "value": "[if(variables('deployApproved'), reference(extensionResourceId(format('/subscriptions/{0}/resourceGroups/{1}', subscription().subscriptionId, variables('rgName')), 'Microsoft.Resources/deployments', 'device-cleanup-resources'), '2025-04-01').outputs.AUTOMATION_RUNBOOK_NAME.value, '')]"
     },
     "AUTOMATION_RUNTIME_ENVIRONMENT_NAME": {
       "type": "string",
-      "value": "[if(variables('scopeMatches'), reference(extensionResourceId(format('/subscriptions/{0}/resourceGroups/{1}', subscription().subscriptionId, variables('rgName')), 'Microsoft.Resources/deployments', 'device-cleanup-resources'), '2025-04-01').outputs.AUTOMATION_RUNTIME_ENVIRONMENT_NAME.value, '')]"
+      "value": "[if(variables('deployApproved'), reference(extensionResourceId(format('/subscriptions/{0}/resourceGroups/{1}', subscription().subscriptionId, variables('rgName')), 'Microsoft.Resources/deployments', 'device-cleanup-resources'), '2025-04-01').outputs.AUTOMATION_RUNTIME_ENVIRONMENT_NAME.value, '')]"
     },
     "AUTOMATION_SCHEDULE_NAME": {
       "type": "string",
-      "value": "[if(variables('scopeMatches'), reference(extensionResourceId(format('/subscriptions/{0}/resourceGroups/{1}', subscription().subscriptionId, variables('rgName')), 'Microsoft.Resources/deployments', 'device-cleanup-resources'), '2025-04-01').outputs.AUTOMATION_SCHEDULE_NAME.value, '')]"
+      "value": "[if(variables('deployApproved'), reference(extensionResourceId(format('/subscriptions/{0}/resourceGroups/{1}', subscription().subscriptionId, variables('rgName')), 'Microsoft.Resources/deployments', 'device-cleanup-resources'), '2025-04-01').outputs.AUTOMATION_SCHEDULE_NAME.value, '')]"
     },
     "ADVANCED_HUNTING_ENABLED": {
       "type": "string",
@@ -888,7 +902,7 @@
     },
     "DEVICE_ARCHIVE_KEY_VAULT_NAME": {
       "type": "string",
-      "value": "[if(variables('scopeMatches'), reference(extensionResourceId(format('/subscriptions/{0}/resourceGroups/{1}', subscription().subscriptionId, variables('rgName')), 'Microsoft.Resources/deployments', 'device-cleanup-resources'), '2025-04-01').outputs.DEVICE_ARCHIVE_KEY_VAULT_NAME.value, '')]"
+      "value": "[if(variables('deployApproved'), reference(extensionResourceId(format('/subscriptions/{0}/resourceGroups/{1}', subscription().subscriptionId, variables('rgName')), 'Microsoft.Resources/deployments', 'device-cleanup-resources'), '2025-04-01').outputs.DEVICE_ARCHIVE_KEY_VAULT_NAME.value, '')]"
     },
     "DEVICE_ARCHIVE_RETENTION_IN_DAYS": {
       "type": "string",
@@ -952,7 +966,7 @@
     },
     "DEVICE_SECRET_PREFIX": {
       "type": "string",
-      "value": "[if(variables('scopeMatches'), reference(extensionResourceId(format('/subscriptions/{0}/resourceGroups/{1}', subscription().subscriptionId, variables('rgName')), 'Microsoft.Resources/deployments', 'device-cleanup-resources'), '2025-04-01').outputs.DEVICE_SECRET_PREFIX.value, '')]"
+      "value": "[if(variables('deployApproved'), reference(extensionResourceId(format('/subscriptions/{0}/resourceGroups/{1}', subscription().subscriptionId, variables('rgName')), 'Microsoft.Resources/deployments', 'device-cleanup-resources'), '2025-04-01').outputs.DEVICE_SECRET_PREFIX.value, '')]"
     },
     "ENABLE_DELETE_LOCK": {
       "type": "string",
@@ -984,7 +998,7 @@
     },
     "LOGIC_APP_NOTIFICATION_WORKFLOW_NAME": {
       "type": "string",
-      "value": "[if(variables('scopeMatches'), reference(extensionResourceId(format('/subscriptions/{0}/resourceGroups/{1}', subscription().subscriptionId, variables('rgName')), 'Microsoft.Resources/deployments', 'device-cleanup-resources'), '2025-04-01').outputs.LOGIC_APP_NOTIFICATION_WORKFLOW_NAME.value, '')]"
+      "value": "[if(variables('deployApproved'), reference(extensionResourceId(format('/subscriptions/{0}/resourceGroups/{1}', subscription().subscriptionId, variables('rgName')), 'Microsoft.Resources/deployments', 'device-cleanup-resources'), '2025-04-01').outputs.LOGIC_APP_NOTIFICATION_WORKFLOW_NAME.value, '')]"
     },
     "LOGIC_APP_NOTIFY_ON_FAILURE": {
       "type": "string",
