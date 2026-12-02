@@ -253,8 +253,9 @@ function Get-DeviceCleanupScheduleLink {
   }
   $listed = ConvertTo-DeviceCleanupScheduleLink $links[0]
   $exact = ConvertTo-DeviceCleanupScheduleLink (Get-DeviceCleanupArmResource $listed.id '2024-10-23')
-  if ((Get-DeviceCleanupLinkSnapshot $listed | ConvertTo-Json -Depth 12 -Compress) -cne
-      (Get-DeviceCleanupLinkSnapshot $exact | ConvertTo-Json -Depth 12 -Compress)) {
+  if (-not [string]::Equals(
+      (Get-DeviceCleanupLinkSnapshot $listed | ConvertTo-Json -Depth 12 -Compress),
+      (Get-DeviceCleanupLinkSnapshot $exact | ConvertTo-Json -Depth 12 -Compress), [StringComparison]::Ordinal)) {
     throw "Automation link listing and exact read disagree. $DeviceCleanupMigration"
   }
   return $exact
@@ -445,7 +446,7 @@ function Assert-DeviceCleanupCreatedLink {
   }
   foreach ($key in $Parameters.Keys) {
     $value = $Link.properties.parameters[$key]
-    if ($value -isnot [string] -or $value -ne $Parameters[$key]) {
+    if ($value -isnot [string] -or -not [string]::Equals($value, $Parameters[$key], [StringComparison]::Ordinal)) {
       throw "The scheduled argument '$key' differs from the reviewed value. $DeviceCleanupMigration"
     }
   }
@@ -670,7 +671,8 @@ function Get-DeviceCleanupLiteralDefaults {
     $shipped = $expected.ParamBlock.Parameters[$i]
     $name = $current.Name.VariablePath.UserPath
     $literal = $current.DefaultValue
-    if ($name -cne $shipped.Name.VariablePath.UserPath -or $literal -isnot [System.Management.Automation.Language.StringConstantExpressionAst] -or
+    if (-not [string]::Equals($name, $shipped.Name.VariablePath.UserPath, [StringComparison]::Ordinal) -or
+        $literal -isnot [System.Management.Automation.Language.StringConstantExpressionAst] -or
         $literal.StringConstantType -ne 'SingleQuoted' -or $literal.Value -match '^__[A-Z][A-Z_]+__$|[\r\n]') {
       throw "A runbook default is missing, computed or unrecognized. $DeviceCleanupMigration"
     }
@@ -678,7 +680,7 @@ function Get-DeviceCleanupLiteralDefaults {
     $extent = $literal.Extent
     $normalized = $normalized.Substring(0, $extent.StartOffset) + $shipped.DefaultValue.Extent.Text + $normalized.Substring($extent.EndOffset)
   }
-  if ($normalized.TrimEnd() -cne $template.TrimEnd()) {
+  if (-not [string]::Equals($normalized.TrimEnd(), $template.TrimEnd(), [StringComparison]::Ordinal)) {
     throw "The published or draft runbook is outside the supported Device Cleanup revision. Review the exact source and defaults in controlled maintenance. $DeviceCleanupMigration"
   }
   return $defaults
@@ -799,7 +801,9 @@ function Get-DeviceCleanupReview {
     if ($published) { $defaults = Get-DeviceCleanupLiteralDefaults $published }
     if ($assets.r.properties.state -eq 'Edit') {
       $draft = Get-DeviceCleanupRunbookContent $Context "$($target.runbookId)/draft/content"
-      if ($link -and $draft -cne $published) { throw "An independent Automation draft already exists. Resolve it before republication. $DeviceCleanupMigration" }
+      if ($link -and -not [string]::Equals($draft, $published, [StringComparison]::Ordinal)) {
+        throw "An independent Automation draft already exists. Resolve it before republication. $DeviceCleanupMigration"
+      }
       if (-not $defaults) { $defaults = Get-DeviceCleanupLiteralDefaults $draft }
     }
   }
@@ -821,7 +825,8 @@ function Get-DeviceCleanupReview {
       if (-not $assets.w -or -not $resolved.NotificationCallbackUrl) {
         throw "The effective notification destination could not be verified. $DeviceCleanupMigration"
       }
-      if ($resolved.NotificationCallbackUrl -cne (Get-DeviceCleanupNotificationCallback $Context $target)) {
+      $callback = Get-DeviceCleanupNotificationCallback $Context $target
+      if (-not [string]::Equals($resolved.NotificationCallbackUrl, $callback, [StringComparison]::Ordinal)) {
         throw "The effective notification destination differs from the verified workflow. $DeviceCleanupMigration"
       }
     }
@@ -842,7 +847,8 @@ function Get-DeviceCleanupReview {
         throw "The Automation draft cannot be tied to the interrupted inert installation. $DeviceCleanupMigration"
       }
       $callback = if ($target.workflow) { Get-DeviceCleanupNotificationCallback $Context $target }
-      if ($draft -cne (New-DeviceCleanupInertRunbookContent $Context $target $values $job $callback)) {
+      $expectedDraft = New-DeviceCleanupInertRunbookContent $Context $target $values $job $callback
+      if (-not [string]::Equals($draft, $expectedDraft, [StringComparison]::Ordinal)) {
         throw "An independent Automation draft already exists. Resolve it before inert repair. $DeviceCleanupMigration"
       }
     }
@@ -926,8 +932,9 @@ function Assert-DeviceCleanupLinkAndCadence {
   param($Inventory, $ExpectedCadence)
   $target = $Inventory.target
   $current = Get-DeviceCleanupScheduleLink $target.automationAccountId $target.runbook $target.schedule
-  if ((Get-DeviceCleanupLinkSnapshot $current | ConvertTo-Json -Depth 12 -Compress) -cne
-      (Get-DeviceCleanupLinkSnapshot $Inventory.link | ConvertTo-Json -Depth 12 -Compress)) {
+  if (-not [string]::Equals(
+      (Get-DeviceCleanupLinkSnapshot $current | ConvertTo-Json -Depth 12 -Compress),
+      (Get-DeviceCleanupLinkSnapshot $Inventory.link | ConvertTo-Json -Depth 12 -Compress), [StringComparison]::Ordinal)) {
     throw "The schedule link or its pins changed after review. $DeviceCleanupMigration"
   }
   $schedule = Get-DeviceCleanupArmResource $target.scheduleId '2024-10-23'

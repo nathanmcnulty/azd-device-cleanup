@@ -265,7 +265,9 @@ function Assert-DeviceCleanupRunbookContent {
   param($Path, [string] $Expected)
 
   $actual = Get-DeviceCleanupRunbookContent $context $Path
-  if ($actual -cne $Expected.Replace("`r`n", "`n")) { throw "Runbook content changed at '$Path'. $DeviceCleanupMigration" }
+  if (-not [string]::Equals($actual, $Expected.Replace("`r`n", "`n"), [StringComparison]::Ordinal)) {
+    throw "Runbook content changed at '$Path'. $DeviceCleanupMigration"
+  }
 }
 
 function Assert-DeviceCleanupRunbookDraftState {
@@ -424,9 +426,9 @@ if ($review.published) {
   Assert-DeviceCleanupRunbookContent "$($target.runbookId)/content" $review.published
 }
 
-if ($content -cne $review.published -or $review.draft) {
+if (-not [string]::Equals($content, $review.published, [StringComparison]::Ordinal) -or $review.draft) {
   Assert-DeviceCleanupRunbookDraftState $inventory $review
-  if ($content -cne $review.draft) {
+  if (-not [string]::Equals($content, $review.draft, [StringComparison]::Ordinal)) {
     Invoke-DeviceCleanupAutomationWrite -Path "$($target.runbookId)/draft/content" -Method PUT -Body $content -ContentType 'text/plain; charset=utf-8'
   }
   Assert-DeviceCleanupLinkAndCadence $inventory $cadence
@@ -456,8 +458,9 @@ if (-not $inventory.link) {
   catch { Write-Warning "Could not read the expected schedule link '$linkId'. Checking for competing associations." }
   $verifiedLink = Get-DeviceCleanupScheduleLink $target.automationAccountId $target.runbook $target.schedule
   Assert-DeviceCleanupCreatedLink $verifiedLink $linkId $jobParameters
-  if ($exact -and (Get-DeviceCleanupLinkSnapshot (ConvertTo-DeviceCleanupScheduleLink $exact) | ConvertTo-Json -Depth 12 -Compress) -cne
-      (Get-DeviceCleanupLinkSnapshot $verifiedLink | ConvertTo-Json -Depth 12 -Compress)) {
+  if ($exact -and -not [string]::Equals(
+      (Get-DeviceCleanupLinkSnapshot (ConvertTo-DeviceCleanupScheduleLink $exact) | ConvertTo-Json -Depth 12 -Compress),
+      (Get-DeviceCleanupLinkSnapshot $verifiedLink | ConvertTo-Json -Depth 12 -Compress), [StringComparison]::Ordinal)) {
     throw "The deterministic schedule link changed during readback. $DeviceCleanupMigration"
   }
 }

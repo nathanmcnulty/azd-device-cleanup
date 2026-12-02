@@ -262,7 +262,11 @@ Describe 'Offline preprovision and postprovision hooks' {
         $fixture.link = @{ id = $path; properties = $parameters }
         if ($fixture.lostResponse) { throw 'Synthetic transport loss after acceptance' }
       } elseif (($path -eq "$($target.runbookId)/draft/content" -or $path -eq "$($target.runbookId)/content") -and -not $Method) {
-        $content = if ($path -like '*/draft/content') { $fixture.draft } else { $fixture.content }
+        $content = if ($path -like '*/draft/content') {
+          $fixture.draftReads++
+          if ($fixture.draftAfterReview -and $fixture.draftReads -ge 3) { $fixture.draftAfterReview }
+          else { $fixture.draft }
+        } else { $fixture.content }
         if (-not $content) {
           $response = [System.Net.Http.HttpResponseMessage]::new([System.Net.HttpStatusCode]::NotFound)
           throw [Microsoft.PowerShell.Commands.HttpResponseException]::new('Synthetic missing runbook content', $response)
@@ -298,7 +302,7 @@ Describe 'Offline preprovision and postprovision hooks' {
     $defaults.NotifyOnSuccess | Should -BeExactly 'true'
     $defaults.NotifyOnFailure | Should -BeExactly 'true'
     $defaults.NotifyOnNoAction | Should -BeExactly 'false'
-    ($defaults.NotificationCallbackUrl -ceq $fixture.callback) | Should -BeTrue
+    [string]::Equals($defaults.NotificationCallbackUrl, $fixture.callback, [StringComparison]::Ordinal) | Should -BeTrue
     $fixture.link.id | Should -Be $preview.scheduleLinkId
     $fixture.link.properties.parameters.MaxDisableCount | Should -Be '20'
     $fixture.link.properties.parameters.ExcludedDeviceGroupId | Should -BeIn $fixture.groups.Keys
@@ -400,24 +404,60 @@ Describe 'Offline preprovision and postprovision hooks' {
     $preview.mode | Should -Be 'partial'
     $preview.scheduleLinkId | Should -Be $firstPreview.scheduleLinkId
     Invoke-OfflinePost | Should -Match 'Verified schedule link'
-    ($fixture.content -ceq $draft) | Should -BeTrue
+    [string]::Equals($fixture.content, $draft, [StringComparison]::Ordinal) | Should -BeTrue
     $fixture.link.id | Should -Be $firstPreview.scheduleLinkId
     $fixture.writes.ToArray() -join ',' | Should -BeExactly 'publish,link'
   }
 
-  It 'blocks a competing draft over an inert published source in both hooks before any writes' {
+  It 'blocks a competing draft over an inert published source in both hooks before any writes (<Case>)' -ForEach @(
+    @{ Case = 'different default' }
+    @{ Case = 'soft hyphen' }
+  ) {
     $null = Approve-OfflinePreview $fixture
     $null = Invoke-OfflinePost
     $fixture.link = $null
     $null = Approve-OfflinePreview $fixture
     $fixture.resources[$target.runbookId].properties.state = 'Edit'
-    $fixture.draft = $fixture.content.Replace("[string] `$MaxDisableCount = '20'", "[string] `$MaxDisableCount = '12'")
+    $fixture.draft = if ($Case -eq 'soft hyphen') {
+      $fixture.content.Replace($fixture.callback, $fixture.callback.Insert($fixture.callback.Length - 1, [string] [char] 0x00AD))
+    } else {
+      $fixture.content.Replace("[string] `$MaxDisableCount = '20'", "[string] `$MaxDisableCount = '12'")
+    }
     $competingDraft = $fixture.draft
     $fixture.writes.Clear()
-    { & (Join-Path $repo 'scripts/preprovision.ps1') } | Should -Throw '*independent Automation draft*'
-    { Invoke-OfflinePost } | Should -Throw '*independent Automation draft*'
+    foreach ($hook in @('preprovision', 'postprovision')) {
+      $messages = [Collections.Generic.List[string]]::new()
+      try {
+        & (Join-Path $repo "scripts/$hook.ps1") *>&1 | ForEach-Object { $messages.Add([string] $_) }
+      }
+      catch {
+        $_.Exception.Message | Should -Match 'independent Automation draft'
+        $messages.Add($_.Exception.Message)
+      }
+      ($messages -join ' ') | Should -Match 'independent Automation draft'
+      ($messages -join ' ') | Should -Not -Match 'DEVICE_CLEANUP_PREVIEW|reviewed\.example\.test|offline-reviewed-signatur'
+    }
     $fixture.writes.Count | Should -Be 0
-    ($fixture.draft -ceq $competingDraft) | Should -BeTrue
+    [string]::Equals($fixture.draft, $competingDraft, [StringComparison]::Ordinal) | Should -BeTrue
+    $fixture.link | Should -BeNullOrEmpty
+  }
+
+  It 'rejects a soft hyphen added to the draft on postprovision readback before any writes' {
+    $null = Approve-OfflinePreview $fixture
+    $fixture.failPublish = $true
+    { Invoke-OfflinePost } | Should -Throw '*could not confirm the requested operation*'
+    $fixture.failPublish = $false
+    $null = Approve-OfflinePreview $fixture
+    $fixture.draftReads = 0
+    $fixture.draftAfterReview = $fixture.draft.Replace($fixture.callback, $fixture.callback.Insert($fixture.callback.Length - 1, [string] [char] 0x00AD))
+    $fixture.writes.Clear()
+    $messages = [Collections.Generic.List[string]]::new()
+    try { Invoke-OfflinePost *>&1 | ForEach-Object { $messages.Add([string] $_) } }
+    catch { $messages.Add($_.Exception.Message) }
+    ($messages -join ' ') | Should -Match 'Runbook content changed'
+    ($messages -join ' ') | Should -Not -Match 'reviewed\.example\.test|offline-reviewed-signatur'
+    $fixture.draftReads | Should -Be 3
+    $fixture.writes.Count | Should -Be 0
     $fixture.link | Should -BeNullOrEmpty
   }
 
@@ -451,6 +491,7 @@ Describe 'Offline preprovision and postprovision hooks' {
   It 'routes an unverified linked callback to maintenance without disclosing either URL (<Case>)' -ForEach @(
     @{ Case = 'published default mismatch' }
     @{ Case = 'schedule pin mismatch' }
+    @{ Case = 'schedule pin soft hyphen' }
     @{ Case = 'empty effective pin' }
     @{ Case = 'lookup failed' }
   ) {
@@ -461,6 +502,10 @@ Describe 'Offline preprovision and postprovision hooks' {
     switch ($Case) {
       'published default mismatch' { $fixture.content = $fixture.content.Replace($fixture.callback, $otherCallback) }
       'schedule pin mismatch' { $fixture.link.properties.parameters.NotificationCallbackUrl = $otherCallback }
+      'schedule pin soft hyphen' {
+        $otherCallback = $fixture.callback.Insert($fixture.callback.Length - 1, [string] [char] 0x00AD)
+        $fixture.link.properties.parameters.NotificationCallbackUrl = $otherCallback
+      }
       'empty effective pin' { $fixture.link.properties.parameters.NotificationCallbackUrl = '' }
       'lookup failed' { $fixture.callbackDenied = $true }
     }
@@ -473,7 +518,7 @@ Describe 'Offline preprovision and postprovision hooks' {
       catch { $messages.Add($_.Exception.Message) }
       $diagnostic = $messages -join ' '
       $diagnostic | Should -Match 'notification destination.*controlled maintenance'
-      $diagnostic | Should -Not -Match 'DEVICE_CLEANUP_PREVIEW|https://(reviewed|other)\.example\.test|offline-(reviewed|other)-signature'
+      $diagnostic | Should -Not -Match 'DEVICE_CLEANUP_PREVIEW|https://(reviewed|other)\.example\.test|offline-(reviewed|other)-signatur'
     }
     $fixture.writes.Count | Should -Be 0
     $fixture.link | Should -Not -BeNullOrEmpty
