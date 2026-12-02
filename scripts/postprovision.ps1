@@ -210,13 +210,14 @@ function Ensure-DeviceCleanupVaultRole {
     'Key Vault Secrets Officer' = 'b86a8fe4-44ce-4948-aee5-eccb2c155cd7'
     'Key Vault Secrets User' = '4633458b-17de-408a-b874-0445c86b69e6'
   }[$Role]
+  $roleDefinitionId = "/subscriptions/$SubscriptionId/providers/Microsoft.Authorization/roleDefinitions/$roleId"
   $query = @('role', 'assignment', 'list', '--subscription', $SubscriptionId, '--assignee-object-id', $ObjectId, '--scope', $VaultId, '--role', $roleId)
   $assignments = Invoke-DeviceCleanupAzureRead $query
   if ($assignments -isnot [array]) { throw "Could not verify '$Role' assignments on the exact vault." }
   $matching = @($assignments | Where-Object {
     (Test-DeviceCleanupString $_.scope $VaultId OrdinalIgnoreCase) -and
       (Test-DeviceCleanupString $_.principalId $ObjectId OrdinalIgnoreCase) -and
-      (Test-DeviceCleanupString $_.roleDefinitionId "/subscriptions/$SubscriptionId/providers/Microsoft.Authorization/roleDefinitions/$roleId" OrdinalIgnoreCase)
+      (Test-DeviceCleanupString $_.roleDefinitionId $roleDefinitionId OrdinalIgnoreCase)
   })
   if ($matching.Count -eq 0) {
     $result = az role assignment create --subscription $SubscriptionId --assignee-object-id $ObjectId `
@@ -225,7 +226,7 @@ function Ensure-DeviceCleanupVaultRole {
     $created = $result | ConvertFrom-Json -AsHashtable
     if (-not (Test-DeviceCleanupString $created.scope $VaultId OrdinalIgnoreCase) -or
         -not (Test-DeviceCleanupString $created.principalId $ObjectId OrdinalIgnoreCase) -or
-        $created.roleDefinitionId -isnot [string] -or $created.roleDefinitionId -notmatch "/$roleId\z") {
+        -not (Test-DeviceCleanupString $created.roleDefinitionId $roleDefinitionId OrdinalIgnoreCase)) {
       throw "Could not verify '$Role' on the exact vault."
     }
   }
@@ -325,7 +326,7 @@ function Get-DeviceCleanupPostReview {
   $outputs = Get-DeviceCleanupArmRecord $context $target $deploymentName
   Assert-DeviceCleanupArmOutputs $outputs $context $target $intent $approval $deploymentName
   $principalId = $inventory.assets.a.identity.principalId
-  if (-not (Test-DeviceCleanupString $outputs.AUTOMATION_ACCOUNT_PRINCIPAL_ID.value $principalId OrdinalIgnoreCase)) { throw 'ARM output and live Automation managed identity differ.' }
+  if (-not (Test-DeviceCleanupGuidMatch $outputs.AUTOMATION_ACCOUNT_PRINCIPAL_ID.value $principalId)) { throw 'ARM output and live Automation managed identity differ.' }
 
   $before = [ordered]@{}
   foreach ($key in $inventory.assets.Keys) {

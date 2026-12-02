@@ -175,7 +175,14 @@ var vaultName = planParts[8]
 var workflowName = planParts[9]
 // g group, a account, v vault, w workflow, t runtime, r runbook, s schedule, l link.
 var existingAssets = planParts[10]
-var scopeMatches = !empty(reviewedPlan) && planParts[1] == tenant().tenantId && planParts[2] == subscription().subscriptionId && planParts[3] == provisioningPrincipalId && planParts[4] == environmentName && planParts[5] == location && planParts[6] == rgName
+
+// ARM supplies valid tenant and subscription GUIDs. Validate the caller-supplied principal too.
+var principalId = toLower(provisioningPrincipalId)
+var principalSegments = map(split(principalId, '-'), segment => length(segment))
+var principalInvalidCharacters = filter(range(0, min(length(principalId), 36)), i => !contains('0123456789abcdef-', substring(principalId, i, 1)))
+var principalMatches = principalSegments == [8, 4, 4, 4, 12] && empty(principalInvalidCharacters) && toLower(planParts[3]) == principalId
+var scopeIdsMatch = toLower(planParts[1]) == toLower(tenant().tenantId) && toLower(planParts[2]) == toLower(subscription().subscriptionId) && principalMatches
+var scopeMatches = !empty(reviewedPlan) && scopeIdsMatch && planParts[4] == environmentName && planParts[5] == location && planParts[6] == rgName
 var namesMatch = (empty(automationAccountName) || automationAccountName == automationName) && (empty(keyVaultName) || keyVaultName == vaultName) && (!logicAppNotificationsEnabled || empty(logicAppNotificationWorkflowName) || logicAppNotificationWorkflowName == workflowName)
 var inertInputs = !disableEnabled && !deleteEnabled && intuneCheckInExtensionAttributeNumber == 0 && defenderCheckInExtensionAttributeNumber == 0 && !intuneDynamicGroupEnabled && !defenderDynamicGroupEnabled && empty(intuneDynamicGroupRule) && empty(defenderDynamicGroupRule)
 var deployApproved = scopeMatches && namesMatch && (contains(existingAssets, 'l') || inertInputs)

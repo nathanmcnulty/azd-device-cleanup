@@ -5,7 +5,7 @@
     "_generator": {
       "name": "bicep",
       "version": "0.46.1.21595",
-      "templateHash": "16448042326451808267"
+      "templateHash": "3431702698439829624"
     }
   },
   "parameters": {
@@ -354,7 +354,12 @@
     "vaultName": "[variables('planParts')[8]]",
     "workflowName": "[variables('planParts')[9]]",
     "existingAssets": "[variables('planParts')[10]]",
-    "scopeMatches": "[and(and(and(and(and(and(not(empty(parameters('reviewedPlan'))), equals(variables('planParts')[1], tenant().tenantId)), equals(variables('planParts')[2], subscription().subscriptionId)), equals(variables('planParts')[3], parameters('provisioningPrincipalId'))), equals(variables('planParts')[4], parameters('environmentName'))), equals(variables('planParts')[5], parameters('location'))), equals(variables('planParts')[6], variables('rgName')))]",
+    "principalId": "[toLower(parameters('provisioningPrincipalId'))]",
+    "principalSegments": "[map(split(variables('principalId'), '-'), lambda('segment', length(lambdaVariables('segment'))))]",
+    "principalInvalidCharacters": "[filter(range(0, min(length(variables('principalId')), 36)), lambda('i', not(contains('0123456789abcdef-', substring(variables('principalId'), lambdaVariables('i'), 1)))))]",
+    "principalMatches": "[and(and(equals(variables('principalSegments'), createArray(8, 4, 4, 4, 12)), empty(variables('principalInvalidCharacters'))), equals(toLower(variables('planParts')[3]), variables('principalId')))]",
+    "scopeIdsMatch": "[and(and(equals(toLower(variables('planParts')[1]), toLower(tenant().tenantId)), equals(toLower(variables('planParts')[2]), toLower(subscription().subscriptionId))), variables('principalMatches'))]",
+    "scopeMatches": "[and(and(and(and(not(empty(parameters('reviewedPlan'))), variables('scopeIdsMatch')), equals(variables('planParts')[4], parameters('environmentName'))), equals(variables('planParts')[5], parameters('location'))), equals(variables('planParts')[6], variables('rgName')))]",
     "namesMatch": "[and(and(or(empty(parameters('automationAccountName')), equals(parameters('automationAccountName'), variables('automationName'))), or(empty(parameters('keyVaultName')), equals(parameters('keyVaultName'), variables('vaultName')))), or(or(not(parameters('logicAppNotificationsEnabled')), empty(parameters('logicAppNotificationWorkflowName'))), equals(parameters('logicAppNotificationWorkflowName'), variables('workflowName'))))]",
     "inertInputs": "[and(and(and(and(and(and(and(not(parameters('disableEnabled')), not(parameters('deleteEnabled'))), equals(parameters('intuneCheckInExtensionAttributeNumber'), 0)), equals(parameters('defenderCheckInExtensionAttributeNumber'), 0)), not(parameters('intuneDynamicGroupEnabled'))), not(parameters('defenderDynamicGroupEnabled'))), empty(parameters('intuneDynamicGroupRule'))), empty(parameters('defenderDynamicGroupRule')))]",
     "deployApproved": "[and(and(variables('scopeMatches'), variables('namesMatch')), or(contains(variables('existingAssets'), 'l'), variables('inertInputs')))]"

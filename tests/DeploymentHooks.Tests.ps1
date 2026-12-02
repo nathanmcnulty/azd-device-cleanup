@@ -12,11 +12,11 @@ Describe 'Offline preprovision and postprovision hooks' {
     }
     $env:AZURE_ENV_NAME = 'offline-hook'
     $env:AZURE_LOCATION = 'eastus'
-    $env:AZURE_SUBSCRIPTION_ID = '00000000-0000-0000-0000-000000000001'
-    $env:AZURE_TENANT_ID = '00000000-0000-0000-0000-000000000002'
+    $env:AZURE_SUBSCRIPTION_ID = 'a0000000-0000-0000-0000-000000000001'
+    $env:AZURE_TENANT_ID = 'b0000000-0000-0000-0000-000000000002'
     $env:DEVICE_CLEANUP_DEPLOYMENT_NAME = 'offline-123'
-    $adminId = '00000000-0000-0000-0000-000000000003'
-    $managedId = '00000000-0000-0000-0000-000000000004'
+    $adminId = 'c0000000-0000-0000-0000-000000000003'
+    $managedId = 'd0000000-0000-0000-0000-000000000004'
 
     function az {
       $global:LASTEXITCODE = 0
@@ -58,9 +58,12 @@ Describe 'Offline preprovision and postprovision hooks' {
           else {
             if ($arguments[2] -ne 'create' -or $arguments -notcontains $target.vaultId) { throw 'Unexpected role assignment.' }
             $fixture.writes.Add('vault-role')
+            $roleSubscription = if ($fixture.roleSubscription) { $fixture.roleSubscription } else { $env:AZURE_SUBSCRIPTION_ID }
+            $definition = "/subscriptions/$roleSubscription/providers/Microsoft.Authorization/roleDefinitions/$roleId"
+            if ($fixture.uppercaseRoleDefinitions) { $definition = $definition.ToUpperInvariant() }
             $fixture.vaultRoles[$key] = @{
               scope = $target.vaultId; principalId = $principal
-              roleDefinitionId = "/subscriptions/$($env:AZURE_SUBSCRIPTION_ID)/providers/Microsoft.Authorization/roleDefinitions/$roleId"
+              roleDefinitionId = $definition
             }
             $fixture.vaultRoles[$key]
           }
@@ -330,6 +333,59 @@ Describe 'Offline preprovision and postprovision hooks' {
     $fixture.writes.Count | Should -Be 0
   }
 
+  It 'rejects a fresh unsupported secret prefix before review from either hook' {
+    $null = Approve-OfflinePreview $fixture
+    $testRoot = Join-Path $TestDrive 'unsupported-prefix'
+    New-Item -ItemType Directory $testRoot | Out-Null
+    foreach ($folder in @('scripts', 'infra', 'runbooks')) { Copy-Item -Recurse (Join-Path $repo $folder) $testRoot }
+    $path = Join-Path $testRoot 'infra/main.parameters.json'
+    $json = Get-Content $path -Raw | ConvertFrom-Json -AsHashtable
+    $invalidPrefix = "team$([char] 0x2019)s"
+    $json.parameters.secretNamePrefix = @{ value = $invalidPrefix }
+    $json | ConvertTo-Json -Depth 12 | Set-Content $path
+    $fixture.arm.outputs.DEVICE_SECRET_PREFIX.value = $invalidPrefix
+    foreach ($hook in @('preprovision', 'postprovision')) {
+      $messages = try { & (Join-Path $testRoot "scripts/$hook.ps1") *>&1 } catch { $_.Exception.Message }
+      $diagnostic = $messages -join ' '
+      $diagnostic | Should -Match 'secretNamePrefix'
+      $diagnostic | Should -Not -Match "DEVICE_CLEANUP_PREVIEW|$invalidPrefix"
+    }
+    $fixture.writes.Count | Should -Be 0
+  }
+
+  It 'round-trips ASCII and typographic quotes and PowerShell metacharacters in the callback through both hooks' {
+    $fixture.callback = $fixture.callback + '&token=' + [string] [char] 39 + [string] [char] 34 +
+      [string] [char] 0x2018 + [string] [char] 0x2019 + [string] [char] 0x201A + [string] [char] 0x201B +
+      [string] [char] 0x201C + [string] [char] 0x201D + '`$(offline-test-value)'
+    $preview = Approve-OfflinePreview $fixture
+    $hookOutput = Invoke-OfflinePost *>&1
+    $defaults = Get-DeviceCleanupLiteralDefaults $fixture.content
+    [string]::Equals($defaults.NotificationCallbackUrl, $fixture.callback, [StringComparison]::Ordinal) | Should -BeTrue
+    $defaults.ExcludedDeviceGroupId | Should -BeExactly $fixture.link.properties.parameters.ExcludedDeviceGroupId
+    $rerun = Approve-OfflinePreview $fixture
+    $rerun.notificationEffects.destination | Should -Be 'verified'
+    (@($preview | ConvertTo-Json -Depth 20) + @($hookOutput) + @($rerun | ConvertTo-Json -Depth 20) -join ' ') |
+      Should -Not -Match 'offline-reviewed-signature|offline-test-value'
+  }
+
+  It 'rejects a newline in callback evidence before any postprovision writes' {
+    $null = Approve-OfflinePreview $fixture
+    $fixture.callback += "`r`noffline-multiline-token"
+    $messages = try { Invoke-OfflinePost *>&1 } catch { $_.Exception.Message }
+    ($messages -join ' ') | Should -Match 'notification destination could not be verified'
+    ($messages -join ' ') | Should -Not -Match 'offline-reviewed-signature|offline-multiline-token'
+    $fixture.writes.Count | Should -Be 0
+  }
+
+  It 'rejects a runbook with a parser error outside its parameter block before any postprovision writes' {
+    $source = Get-Content -Raw (Join-Path $repo 'runbooks/DeviceCleanup.ps1')
+    $fixture.invalidSource = "$source`nif (`$true) {`n"
+    Mock Get-Content { $fixture.invalidSource } -ParameterFilter { $LiteralPath -like '*runbooks/DeviceCleanup.ps1' }
+    $null = Approve-OfflinePreview $fixture
+    { Invoke-OfflinePost } | Should -Throw '*runbook template*'
+    $fixture.writes.Count | Should -Be 0
+  }
+
   It 'runs a paginated legacy rerun with pins, published omissions, cadence and conditional assignment parity' {
     $null = Approve-OfflinePreview $fixture
     $null = Invoke-OfflinePost
@@ -481,15 +537,37 @@ Describe 'Offline preprovision and postprovision hooks' {
     $fixture.content = $fixture.content.Replace($fixture.callback, $otherCallback)
     $fixture.link.properties.parameters.NotificationsEnabled = 'TrUe'
     $fixture.link.properties.parameters.NotificationCallbackUrl = $fixture.callback
+    $fixture.resources[$target.workflowId].forward = $true
     $preview = Approve-OfflinePreview $fixture
     $preview.notificationEffects.workflow | Should -Be $target.workflow
     $preview.notificationEffects.destination | Should -Be 'verified'
+    $preview.notificationEffects.downstreamForwarding | Should -BeTrue
     $fixture.writes.Clear()
     $hookOutput = Invoke-OfflinePost *>&1
     ($preview | ConvertTo-Json -Depth 20 -Compress) | Should -Not -Match 'https://(reviewed|other)\.example\.test|offline-(reviewed|other)-signature'
     ($hookOutput | Out-String) | Should -Not -Match 'https://(reviewed|other)\.example\.test|offline-(reviewed|other)-signature'
     $fixture.writes.Count | Should -Be 0
     $fixture.content.Contains($otherCallback) | Should -BeTrue
+  }
+
+  It 'rejects malformed linked forwarding evidence before emitting a preview or writing (<Case>)' -ForEach @(
+    @{ Case = 'string'; Evidence = 'https://forwarding.example.test/trigger?sig=offline-forwarding-signature' }
+    @{ Case = 'numeric'; Evidence = 1 }
+    @{ Case = 'missing'; Evidence = $null }
+  ) {
+    $null = Approve-OfflinePreview $fixture
+    $null = Invoke-OfflinePost
+    $null = Approve-OfflinePreview $fixture
+    $fixture.resources[$target.workflowId].forward = $Evidence
+    $fixture.writes.Clear()
+    foreach ($hook in @('preprovision', 'postprovision')) {
+      $messages = [Collections.Generic.List[string]]::new()
+      try { & (Join-Path $repo "scripts/$hook.ps1") *>&1 | ForEach-Object { $messages.Add([string] $_) } }
+      catch { $messages.Add($_.Exception.Message) }
+      ($messages -join ' ') | Should -Match 'workflow forwarding evidence'
+      ($messages -join ' ') | Should -Not -Match 'DEVICE_CLEANUP_PREVIEW|forwarding\.example\.test|offline-forwarding-signature'
+    }
+    $fixture.writes.Count | Should -Be 0
   }
 
   It 'routes an unverified linked callback to maintenance without disclosing either URL (<Case>)' -ForEach @(
@@ -643,6 +721,63 @@ Describe 'Offline preprovision and postprovision hooks' {
     $fixture.arm.outputs.DEVICE_DISABLE_ENABLED.value = "false$([char] 0x00AD)"
     { Invoke-OfflinePost } | Should -Throw '*DEVICE_DISABLE_ENABLED*'
     $fixture.writes.Count | Should -Be 0
+  }
+
+  It 'accepts casing differences in valid ARM scope and managed identity GUIDs' {
+    $null = Approve-OfflinePreview $fixture
+    foreach ($key in @('AZURE_SUBSCRIPTION_ID', 'AZURE_TENANT_ID', 'DEVICE_CLEANUP_PROVISIONING_PRINCIPAL_ID', 'AUTOMATION_ACCOUNT_PRINCIPAL_ID')) {
+      $fixture.arm.outputs[$key].value = $fixture.arm.outputs[$key].value.ToUpperInvariant()
+    }
+    Invoke-OfflinePost | Should -Match 'Verified schedule link'
+  }
+
+  It 'rejects malformed or divergent ARM GUIDs and case drift in the approval reference (<Key>)' -ForEach @(
+    @{ Key = 'AZURE_TENANT_ID'; Change = 'braced'; Diagnostic = 'AZURE_TENANT_ID' }
+    @{ Key = 'DEVICE_CLEANUP_PROVISIONING_PRINCIPAL_ID'; Change = 'different'; Diagnostic = 'DEVICE_CLEANUP_PROVISIONING_PRINCIPAL_ID' }
+    @{ Key = 'AUTOMATION_ACCOUNT_PRINCIPAL_ID'; Change = 'different'; Diagnostic = 'managed identity differ' }
+    @{ Key = 'DEVICE_CLEANUP_REVIEWED_PLAN'; Change = 'case'; Diagnostic = 'DEVICE_CLEANUP_REVIEWED_PLAN' }
+  ) {
+    $null = Approve-OfflinePreview $fixture
+    $output = $fixture.arm.outputs[$Key]
+    $output.value = switch ($Change) {
+      'braced' { '{' + $output.value + '}' }
+      'different' { 'e0000000-0000-0000-0000-000000000007' }
+      'case' { $output.value.ToUpperInvariant() }
+    }
+    { Invoke-OfflinePost } | Should -Throw "*$Diagnostic*"
+    $fixture.writes.Count | Should -Be 0
+  }
+
+  It 'accepts casing differences in both created and existing vault role definition IDs' {
+    $null = Approve-OfflinePreview $fixture
+    $fixture.uppercaseRoleDefinitions = $true
+    Invoke-OfflinePost | Should -Match 'Verified schedule link'
+    @($fixture.writes | Where-Object { $_ -eq 'vault-role' }).Count | Should -Be 2
+    $null = Approve-OfflinePreview $fixture
+    $fixture.writes.Clear()
+    Invoke-OfflinePost | Should -Match 'Verified schedule link'
+    $fixture.writes.Count | Should -Be 0
+  }
+
+  It 'rejects a vault role creation response with the right role GUID under another subscription' {
+    $null = Approve-OfflinePreview $fixture
+    $fixture.roleSubscription = 'f0000000-0000-0000-0000-000000000001'
+    { Invoke-OfflinePost } | Should -Throw "*Could not verify 'Key Vault Secrets Officer' on the exact vault*"
+    @($fixture.writes | Where-Object { $_ -eq 'vault-role' }).Count | Should -Be 1
+    $fixture.writes | Should -Not -Contain 'app-role'
+    $fixture.writes | Should -Not -Contain 'draft'
+  }
+
+  It 'does not reuse existing vault roles whose definition IDs have a different subscription path' {
+    $null = Approve-OfflinePreview $fixture
+    $null = Invoke-OfflinePost
+    foreach ($assignment in $fixture.vaultRoles.Values) {
+      $assignment.roleDefinitionId = $assignment.roleDefinitionId.Replace($env:AZURE_SUBSCRIPTION_ID, 'f0000000-0000-0000-0000-000000000001')
+    }
+    $null = Approve-OfflinePreview $fixture
+    $fixture.writes.Clear()
+    Invoke-OfflinePost | Should -Match 'Verified schedule link'
+    @($fixture.writes | Where-Object { $_ -eq 'vault-role' }).Count | Should -Be 2
   }
 
   It 'checks the same exact link after an accepted PUT loses its response' {

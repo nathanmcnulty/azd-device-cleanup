@@ -60,6 +60,19 @@ function Test-DeviceCleanupString {
   return $Actual -is [string] -and $Expected -is [string] -and [string]::Equals($Actual, $Expected, $Comparison)
 }
 
+function Test-DeviceCleanupGuidMatch {
+  param($Actual, $Expected)
+
+  return (Test-DeviceCleanupObjectId $Actual) -and (Test-DeviceCleanupObjectId $Expected) -and
+    (Test-DeviceCleanupString -Actual $Actual -Expected $Expected -Comparison OrdinalIgnoreCase)
+}
+
+function Test-DeviceCleanupSecretNamePrefix {
+  param($Value)
+
+  return $Value -is [string] -and $Value -cmatch '\A[a-zA-Z0-9-]{1,90}\z'
+}
+
 function Get-DeviceCleanupHash {
   param([string] $Text)
   return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($Text))).ToLowerInvariant()
@@ -170,6 +183,9 @@ function Resolve-DeviceCleanupParameters {
   }
   if ($values.deviceDeleteAfterDays -le $values.deviceDisableAfterDays) {
     throw 'deviceDeleteAfterDays must exceed deviceDisableAfterDays.'
+  }
+  if (-not (Test-DeviceCleanupSecretNamePrefix $values.secretNamePrefix)) {
+    throw "Invalid ARM parameter 'secretNamePrefix'. Use 1 to 90 ASCII letters, digits or hyphens."
   }
   return @{ values = $values; sources = $sources }
 }
@@ -417,11 +433,13 @@ function Assert-DeviceCleanupArmOutputs {
   }
   $values = $Intent.values
   $expected = [ordered]@{
+    DEVICE_CLEANUP_DEPLOYMENT_NAME = $DeploymentName
+    DEVICE_CLEANUP_REVIEWED_PLAN = $Approval
+  }
+  $scopeIds = [ordered]@{
     AZURE_SUBSCRIPTION_ID = $Context.subscriptionId
     AZURE_TENANT_ID = $Context.tenantId
     DEVICE_CLEANUP_PROVISIONING_PRINCIPAL_ID = $Context.principalId
-    DEVICE_CLEANUP_DEPLOYMENT_NAME = $DeploymentName
-    DEVICE_CLEANUP_REVIEWED_PLAN = $Approval
   }
   foreach ($name in $DeviceCleanupOutputs.Keys) {
     $value = $values[$name]
@@ -434,6 +452,11 @@ function Assert-DeviceCleanupArmOutputs {
   $expected.LOGIC_APP_NOTIFICATION_WORKFLOW_NAME = $Target.workflow
   if ($Intent.sources.cleanupScheduleStartTime -eq 'parameter-file') {
     $expected.CLEANUP_SCHEDULE_START_TIME = $values.cleanupScheduleStartTime
+  }
+  foreach ($key in $scopeIds.Keys) {
+    if (-not (Test-DeviceCleanupGuidMatch $Outputs[$key].value $scopeIds[$key])) {
+      throw "ARM output '$key' differs from DEVICE_CLEANUP_PLAN. Stop and inspect the exact deployment before any post-provision changes."
+    }
   }
   foreach ($key in $expected.Keys) {
     $output = $Outputs[$key].value
@@ -592,9 +615,13 @@ function Get-DeviceCleanupInventory {
       -not [object]::Equals($assets.v.properties.enablePurgeProtection, $true) -or (-not $link -and $assets.v.properties.softDeleteRetentionInDays -ne $Values.retentionInDays))) {
     throw 'The archive vault has a different tenant or protection configuration.'
   }
-  if ($assets.w -and -not $link -and (-not (Test-DeviceCleanupString $assets.w.state 'Enabled' OrdinalIgnoreCase) -or
-      -not [object]::Equals($assets.w.forward, $false))) {
-    throw 'The notification workflow differs from the inert installation configuration.'
+  if ($assets.w) {
+    if ($assets.w.forward -isnot [bool]) {
+      throw 'The notification workflow forwarding evidence must be a Boolean.'
+    }
+    if (-not $link -and (-not (Test-DeviceCleanupString $assets.w.state 'Enabled' OrdinalIgnoreCase) -or $assets.w.forward)) {
+      throw 'The notification workflow differs from the inert installation configuration.'
+    }
   }
   $mask = ($assets.Keys -join '') + $(if ($link) { 'l' })
   return @{ target = $target; assets = $assets; mask = $mask; link = $link }
@@ -661,21 +688,38 @@ function New-DeviceCleanupInertRunbookContent {
   foreach ($name in $Job.Keys) { $defaults[$name] = $Job[$name] }
 
   $template = (Get-Content -LiteralPath (Join-Path $PSScriptRoot '../runbooks/DeviceCleanup.ps1') -Raw).Replace("`r`n", "`n")
-  $ast = [System.Management.Automation.Language.Parser]::ParseInput($template, [ref] $null, [ref] $null)
-  $replacements = @{}
-  foreach ($parameter in $ast.ParamBlock.Parameters) {
-    if ($parameter.DefaultValue.Value -cmatch '\A__([A-Z][A-Z_]+)__\z') {
-      $name = $parameter.Name.VariablePath.UserPath
-      if (-not $defaults.ContainsKey($name)) { throw "Missing runbook input '$name'." }
-      $replacements[$Matches[1]] = [string] $defaults[$name]
+  $errors = $null
+  $ast = [System.Management.Automation.Language.Parser]::ParseInput($template, [ref] $null, [ref] $errors)
+  if (@($errors).Count -or -not $ast.ParamBlock) { throw 'The runbook template could not be parsed.' }
+
+  $content = $template
+  $injected = @{}
+  # Replace only parameter literals. Working backwards preserves the source offsets.
+  for ($i = $ast.ParamBlock.Parameters.Count - 1; $i -ge 0; $i--) {
+    $parameter = $ast.ParamBlock.Parameters[$i]
+    $literal = $parameter.DefaultValue
+    if ($literal.Value -cnotmatch '\A__[A-Z][A-Z_]+__\z') { continue }
+
+    $name = $parameter.Name.VariablePath.UserPath
+    if (-not $defaults.ContainsKey($name)) { throw 'The runbook template requires an unknown input.' }
+    $value = [string] $defaults[$name]
+    if ($value -match '[\p{Cc}\p{Zl}\p{Zp}]') { throw "Runbook input '$name' must be a single-line value without control characters." }
+    # PowerShell treats ASCII and typographic apostrophes as single-quote delimiters.
+    $escaped = "'" + [regex]::Replace($value, '[\u0027\u2018-\u201B]', '$0$0') + "'"
+    $extent = $literal.Extent
+    $content = $content.Substring(0, $extent.StartOffset) + $escaped + $content.Substring($extent.EndOffset)
+    $injected[$name] = $value
+  }
+
+  # This parses the entire script, verifies the shipped source outside the defaults,
+  # and accepts only literal strings. Diagnostics must omit parser excerpts and values.
+  $actual = Get-DeviceCleanupLiteralDefaults $content
+  foreach ($name in $defaults.Keys) {
+    if (-not $injected.ContainsKey($name) -or -not (Test-DeviceCleanupString $actual[$name] $injected[$name])) {
+      throw "The rendered runbook did not preserve the literal default for '$name'."
     }
   }
-  return [regex]::Replace($template, "'__([A-Z][A-Z_]+)__'", {
-    param($match)
-    $key = $match.Groups[1].Value
-    if (-not $replacements.ContainsKey($key)) { throw "Missing runbook input '$key'." }
-    "'" + $replacements[$key].Replace("'", "''") + "'"
-  })
+  return $content
 }
 
 function Get-DeviceCleanupRunbookContent {
@@ -752,7 +796,7 @@ function Assert-DeviceCleanupJobArguments {
   }
   if ([int] $Arguments.DeleteAfterDays -le [int] $Arguments.DisableAfterDays -or
       ([int] $Arguments.IntuneCheckInAttributeNumber -gt 0 -and [int] $Arguments.IntuneCheckInAttributeNumber -eq [int] $Arguments.DefenderCheckInAttributeNumber) -or
-      $Arguments.DisableBatchOverrideCount -or $Arguments.SecretNamePrefix -cnotmatch '\A[a-zA-Z0-9-]{1,90}\z' -or
+      $Arguments.DisableBatchOverrideCount -or -not (Test-DeviceCleanupSecretNamePrefix $Arguments.SecretNamePrefix) -or
       -not (Test-DeviceCleanupObjectId $Arguments.ExcludedDeviceGroupId) -or
       -not (Test-DeviceCleanupString $Arguments.KeyVaultName $Target.vault OrdinalIgnoreCase) -or
       -not (Test-DeviceCleanupString $Arguments.EnvironmentName $Target.environment OrdinalIgnoreCase) -or
