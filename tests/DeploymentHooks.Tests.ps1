@@ -230,6 +230,9 @@ Describe 'Offline preprovision and postprovision hooks' {
         $group = $Body | ConvertFrom-Json -AsHashtable
         $group.id = [guid]::NewGuid().ToString()
         if (-not $group.groupTypes) { $group.groupTypes = @() }
+        if ($group.displayName -eq 'device-cleanup-recovery' -and $fixture.recoveryCreateOverrides) {
+          foreach ($key in $fixture.recoveryCreateOverrides.Keys) { $group[$key] = $fixture.recoveryCreateOverrides[$key] }
+        }
         $fixture.groups[$group.id] = $group
         return $group
       }
@@ -476,6 +479,7 @@ Describe 'Offline preprovision and postprovision hooks' {
     $null = Invoke-OfflinePost
     $otherCallback = 'https://other.example.test/trigger?sig=offline-other-signature'
     $fixture.content = $fixture.content.Replace($fixture.callback, $otherCallback)
+    $fixture.link.properties.parameters.NotificationsEnabled = 'TrUe'
     $fixture.link.properties.parameters.NotificationCallbackUrl = $fixture.callback
     $preview = Approve-OfflinePreview $fixture
     $preview.notificationEffects.workflow | Should -Be $target.workflow
@@ -527,7 +531,7 @@ Describe 'Offline preprovision and postprovision hooks' {
   It 'preserves a linked schedule with notifications pinned off when callback lookup is unavailable' {
     $null = Approve-OfflinePreview $fixture
     $null = Invoke-OfflinePost
-    $fixture.link.properties.parameters.NotificationsEnabled = 'false'
+    $fixture.link.properties.parameters.NotificationsEnabled = 'FaLsE'
     $fixture.callbackDenied = $true
     $preview = Approve-OfflinePreview $fixture
     $preview.notificationEffects.enabled | Should -BeFalse
@@ -535,6 +539,109 @@ Describe 'Offline preprovision and postprovision hooks' {
     $preview.notificationEffects.destination | Should -Be 'disabled'
     $fixture.writes.Clear()
     Invoke-OfflinePost | Should -Match 'Verified schedule link'
+    $fixture.writes.Count | Should -Be 0
+  }
+
+  It 'rejects malformed linked pins and worker tokens in both hooks before writes (<InputName>)' -ForEach @(
+    @{ InputName = 'NotificationsEnabled'; MalformedToken = "true`n"; Diagnostic = 'Cannot verify boolean runbook input' }
+    @{ InputName = 'DisableEnabled'; MalformedToken = "true`n"; Diagnostic = 'Cannot verify boolean runbook input' }
+    @{ InputName = 'SecretNamePrefix'; MalformedToken = "device`n"; Diagnostic = 'unsafe limits, exclusions, or target settings' }
+    @{ InputName = 'Worker'; MalformedToken = "legacy-worker`n"; Diagnostic = 'worker group is unrecognized' }
+  ) {
+    $null = Approve-OfflinePreview $fixture
+    $null = Invoke-OfflinePost
+    $null = Approve-OfflinePreview $fixture
+    $fixture.callbackDenied = $true
+    $fixture.link.properties.parameters.NotificationCallbackUrl = 'https://other.example.test/trigger?sig=offline-other-signature'
+    if ($InputName -eq 'Worker') { $fixture.link.properties.runOn = $MalformedToken }
+    else { $fixture.link.properties.parameters[$InputName] = $MalformedToken }
+    $fixture.writes.Clear()
+    [int][char] $MalformedToken[-1] | Should -Be 10
+    $observations = @{}
+    foreach ($hook in @('preprovision', 'postprovision')) {
+      $messages = [Collections.Generic.List[string]]::new()
+      try { & (Join-Path $repo "scripts/$hook.ps1") *>&1 | ForEach-Object { $messages.Add([string] $_) } }
+      catch { $messages.Add($_.Exception.Message) }
+      $observations[$hook] = $messages -join ' '
+    }
+    foreach ($hook in $observations.Keys) {
+      ($observations[$hook] -match $Diagnostic) | Should -BeTrue -Because "$hook must reject $InputName during validation"
+      ($observations[$hook] -match 'DEVICE_CLEANUP_PREVIEW|(reviewed|other)\.example\.test|offline-(reviewed|other)-signature') | Should -BeFalse
+    }
+    $fixture.writes.Count | Should -Be 0
+  }
+
+  It 'refuses same-name group evidence drift before either hook writes (<Case>)' -ForEach @(
+    @{ Case = 'recovery marker'; Role = 'recovery' }
+    @{ Case = 'recovery security flag'; Role = 'recovery' }
+    @{ Case = 'dynamic rule'; Role = 'intune' }
+  ) {
+    $null = Approve-OfflinePreview $fixture
+    $null = Invoke-OfflinePost
+    if ($Role -eq 'intune') {
+      $fixture.link.properties.parameters.IntuneCheckInAttributeNumber = '14'
+      $rule = 'device.extensionAttribute14 -startsWith "Stale|"'
+      $id = '00000000-0000-0000-0000-000000000054'
+      $fixture.groups[$id] = @{
+        id = $id; displayName = "$($target.environment) - Intune stale devices"
+        groupTypes = @('DynamicMembership'); securityEnabled = $true; mailEnabled = $false
+        membershipRule = $rule; membershipRuleProcessingState = 'On'
+        description = "Managed by azd-device-cleanup environment '$($target.environment)'. Default purpose: devices whose Intune-derived extension attribute is stale. Membership rule: $rule"
+      }
+    }
+    $null = Approve-OfflinePreview $fixture
+    $recovery = $fixture.groups.Values | Where-Object displayName -EQ 'device-cleanup-recovery'
+    $fixture.vaultRoles.Clear()
+    switch ($Case) {
+      'recovery marker' { $recovery.description = $recovery.description.Insert(3, [string] [char] 0x00AD) }
+      'recovery security flag' { $recovery.securityEnabled = 'true' }
+      'dynamic rule' { $fixture.groups[$id].membershipRule = $rule.Insert(3, [string] [char] 0x00AD) }
+    }
+    $fixture.writes.Clear()
+    $errorsByHook = @{}
+    foreach ($hook in @('preprovision', 'postprovision')) {
+      try { $null = & (Join-Path $repo "scripts/$hook.ps1") -WarningAction SilentlyContinue }
+      catch { $errorsByHook[$hook] = $_.Exception.Message }
+    }
+    $fixture.vaultRoles.Count | Should -Be 0
+    $fixture.writes.Count | Should -Be 0
+    foreach ($hook in @('preprovision', 'postprovision')) {
+      $errorsByHook[$hook] | Should -Match "Cannot verify the exact owned $Role group"
+    }
+  }
+
+  It 'stops before any vault grant if the created recovery group response differs (<Field>)' -ForEach @(
+    @{ Field = 'description' }
+    @{ Field = 'mailEnabled' }
+  ) {
+    $null = Approve-OfflinePreview $fixture
+    $group = (Get-DeviceCleanupGroups $intent.values).recovery
+    $fixture.recoveryCreateOverrides = if ($Field -eq 'description') {
+      @{ description = $group.description.Insert(3, [string] [char] 0x00AD) }
+    } else { @{ mailEnabled = 0 } }
+    $creationError = $null
+    try { $null = Invoke-OfflinePost }
+    catch { $creationError = $_.Exception.Message }
+    $fixture.writes | Should -Contain 'group'
+    $fixture.writes | Should -Not -Contain 'vault-role'
+    $fixture.vaultRoles.Count | Should -Be 0
+    $creationError | Should -Match 'Could not verify the created Entra group'
+  }
+
+  It 'rejects an altered inert marker in both hooks before writes' {
+    $fixture.existing = $true
+    $null = Approve-OfflinePreview $fixture
+    $fixture.resources[$target.resourceGroupId].tags.'device-cleanup-inert-install' = "1$([char] 0x00AD)"
+    foreach ($hook in @('preprovision', 'postprovision')) {
+      { & (Join-Path $repo "scripts/$hook.ps1") } | Should -Throw '*without retained inert installation evidence*'
+    }
+    $fixture.writes.Count | Should -Be 0
+  }
+
+  It 'rejects a linguistically equal but different live ARM output before writes' {
+    $null = Approve-OfflinePreview $fixture
+    $fixture.arm.outputs.DEVICE_DISABLE_ENABLED.value = "false$([char] 0x00AD)"
+    { Invoke-OfflinePost } | Should -Throw '*DEVICE_DISABLE_ENABLED*'
     $fixture.writes.Count | Should -Be 0
   }
 

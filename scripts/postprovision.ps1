@@ -118,7 +118,7 @@ function Get-ServicePrincipalInfo {
 
   $servicePrincipal = az ad sp show --id $AppId --query '{id:id,appId:appId,displayName:displayName,appRoles:appRoles}' --output json --only-show-errors | ConvertFrom-Json
   Assert-NativeCommandSucceeded -Description "Resolving application '$AppId'"
-  if ($servicePrincipal.appId -ne $AppId -or $servicePrincipal.id -notmatch $DeviceCleanupObjectIdPattern) {
+  if (-not (Test-DeviceCleanupString $servicePrincipal.appId $AppId OrdinalIgnoreCase) -or -not (Test-DeviceCleanupObjectId $servicePrincipal.id)) {
     throw "Could not resolve service principal for appId '$AppId'."
   }
 
@@ -139,15 +139,18 @@ function Ensure-AppRoleAssignments {
 
   foreach ($permissionName in $PermissionNames) {
     $matchingRoles = @($ResourceServicePrincipal.appRoles | Where-Object {
-      $_.value -eq $permissionName -and $_.isEnabled -eq $true -and $_.allowedMemberTypes -contains 'Application'
+      (Test-DeviceCleanupString $_.value $permissionName OrdinalIgnoreCase) -and [object]::Equals($_.isEnabled, $true) -and
+        $_.allowedMemberTypes -is [array] -and
+        ($_.allowedMemberTypes | Where-Object { Test-DeviceCleanupString $_ 'Application' OrdinalIgnoreCase } | Select-Object -First 1)
     })
-    if ($matchingRoles.Count -ne 1 -or $matchingRoles[0].id -notmatch $DeviceCleanupObjectIdPattern) {
+    if ($matchingRoles.Count -ne 1 -or -not (Test-DeviceCleanupObjectId $matchingRoles[0].id)) {
       throw "Could not resolve app role '$permissionName' on resource '$($ResourceServicePrincipal.displayName)'."
     }
 
     $appRole = $matchingRoles[0]
     $alreadyAssigned = $ExistingAssignments | Where-Object {
-      $_.resourceId -eq $ResourceServicePrincipal.id -and $_.appRoleId -eq $appRole.id
+      (Test-DeviceCleanupString $_.resourceId $ResourceServicePrincipal.id OrdinalIgnoreCase) -and
+        (Test-DeviceCleanupString $_.appRoleId $appRole.id OrdinalIgnoreCase)
     } | Select-Object -First 1
 
     if ($alreadyAssigned) {
@@ -162,7 +165,9 @@ function Ensure-AppRoleAssignments {
     }
 
     $created = Invoke-GraphJson -Method POST -Url "https://graph.microsoft.com/v1.0/servicePrincipals/$PrincipalId/appRoleAssignments" -Body $body
-    if ($created.principalId -ne $PrincipalId -or $created.resourceId -ne $ResourceServicePrincipal.id -or $created.appRoleId -ne $appRole.id) {
+    if (-not (Test-DeviceCleanupString $created.principalId $PrincipalId OrdinalIgnoreCase) -or
+        -not (Test-DeviceCleanupString $created.resourceId $ResourceServicePrincipal.id OrdinalIgnoreCase) -or
+        -not (Test-DeviceCleanupString $created.appRoleId $appRole.id OrdinalIgnoreCase)) {
       throw "Graph did not confirm '$permissionName' on the exact managed identity."
     }
 
@@ -192,10 +197,7 @@ function New-DeviceCleanupGroup {
     $body.membershipRuleProcessingState = 'On'
   }
   $created = Invoke-GraphJson -Method 'POST' -Url 'https://graph.microsoft.com/v1.0/groups' -Body $body
-  if ($created.id -notmatch $DeviceCleanupObjectIdPattern -or $created.displayName -ne $Group.name -or $created.description -ne $Group.description -or
-      $created.securityEnabled -ne $true -or $created.mailEnabled -ne $false -or
-      ($Group.rule -and ($created.groupTypes -notcontains 'DynamicMembership' -or $created.membershipRule -ne $Group.rule -or $created.membershipRuleProcessingState -ne 'On')) -or
-      (-not $Group.rule -and $created.groupTypes.Count -ne 0)) {
+  if (-not (Test-DeviceCleanupOwnedGroup $created $Group)) {
     throw "Could not verify the created Entra group '$($Group.name)'. $DeviceCleanupMigration"
   }
   return $created.id
@@ -212,15 +214,18 @@ function Ensure-DeviceCleanupVaultRole {
   $assignments = Invoke-DeviceCleanupAzureRead $query
   if ($assignments -isnot [array]) { throw "Could not verify '$Role' assignments on the exact vault." }
   $matching = @($assignments | Where-Object {
-    $_.scope -eq $VaultId -and $_.principalId -eq $ObjectId -and
-      $_.roleDefinitionId -eq "/subscriptions/$SubscriptionId/providers/Microsoft.Authorization/roleDefinitions/$roleId"
+    (Test-DeviceCleanupString $_.scope $VaultId OrdinalIgnoreCase) -and
+      (Test-DeviceCleanupString $_.principalId $ObjectId OrdinalIgnoreCase) -and
+      (Test-DeviceCleanupString $_.roleDefinitionId "/subscriptions/$SubscriptionId/providers/Microsoft.Authorization/roleDefinitions/$roleId" OrdinalIgnoreCase)
   })
   if ($matching.Count -eq 0) {
     $result = az role assignment create --subscription $SubscriptionId --assignee-object-id $ObjectId `
       --assignee-principal-type $PrincipalType --scope $VaultId --role $roleId --output json --only-show-errors
     Assert-NativeCommandSucceeded -Description "Assigning '$Role' on the reviewed archive vault"
     $created = $result | ConvertFrom-Json -AsHashtable
-    if ($created.scope -ne $VaultId -or $created.principalId -ne $ObjectId -or $created.roleDefinitionId -notmatch "/$roleId$") {
+    if (-not (Test-DeviceCleanupString $created.scope $VaultId OrdinalIgnoreCase) -or
+        -not (Test-DeviceCleanupString $created.principalId $ObjectId OrdinalIgnoreCase) -or
+        $created.roleDefinitionId -isnot [string] -or $created.roleDefinitionId -notmatch "/$roleId\z") {
       throw "Could not verify '$Role' on the exact vault."
     }
   }
@@ -289,15 +294,16 @@ function Get-DeviceCleanupAssignments {
   $visited = @{}
   while ($url) {
     $uri = [uri] $url
-    if ($uri.GetLeftPart([System.UriPartial]::Authority) -ne 'https://graph.microsoft.com' -or $uri.AbsolutePath -ne $root -or $visited.ContainsKey($url)) {
+    if ($uri.GetLeftPart([System.UriPartial]::Authority) -ne 'https://graph.microsoft.com' -or
+        -not [string]::Equals($uri.AbsolutePath, $root, [StringComparison]::OrdinalIgnoreCase) -or $visited.ContainsKey($url)) {
       throw 'Unexpected Graph assignment pagination.'
     }
     $visited[$url] = $true
     $page = Invoke-GraphJson -Method GET -Url $url
     if ($page.value -isnot [array]) { throw 'The managed identity assignments could not be verified.' }
     foreach ($assignment in $page.value) {
-      if ($assignment.principalId -ne $Id -or $assignment.resourceId -notmatch $DeviceCleanupObjectIdPattern -or
-          $assignment.appRoleId -notmatch $DeviceCleanupObjectIdPattern) {
+      if (-not (Test-DeviceCleanupString $assignment.principalId $Id OrdinalIgnoreCase) -or
+          -not (Test-DeviceCleanupObjectId $assignment.resourceId) -or -not (Test-DeviceCleanupObjectId $assignment.appRoleId)) {
         throw 'An existing assignment does not identify the exact managed identity and application role.'
       }
       $assignment
@@ -311,22 +317,23 @@ function Get-DeviceCleanupPostReview {
   $target = $inventory.target
   $deploymentName = $env:DEVICE_CLEANUP_DEPLOYMENT_NAME
   $approval = $env:DEVICE_CLEANUP_APPROVED_PLAN
-  if ($approval -cnotmatch '^[0-9a-f]{64}(?::[^:]+){9}:(-|[gavwtrsl]+)$') { throw 'The reviewed provisioning reference is missing or malformed.' }
+  if ($approval -cnotmatch '\A[0-9a-f]{64}(?::[^:\r\n]+){9}:(-|[gavwtrsl]+)\z') { throw 'The reviewed provisioning reference is missing or malformed.' }
   $parts = $approval.Split(':')
   $mask = $parts[10]
   $expectedAssets = 'gav' + $(if ($target.workflow) { 'w' }) + 'trs' + $(if ($mask.Contains('l')) { 'l' })
-  if ($inventory.mask -cne $expectedAssets) { throw "ARM did not leave the expected exact resources and link. $DeviceCleanupMigration" }
+  if (-not [string]::Equals($inventory.mask, $expectedAssets, [StringComparison]::Ordinal)) { throw "ARM did not leave the expected exact resources and link. $DeviceCleanupMigration" }
   $outputs = Get-DeviceCleanupArmRecord $context $target $deploymentName
   Assert-DeviceCleanupArmOutputs $outputs $context $target $intent $approval $deploymentName
   $principalId = $inventory.assets.a.identity.principalId
-  if ($outputs.AUTOMATION_ACCOUNT_PRINCIPAL_ID.value -ne $principalId) { throw 'ARM output and live Automation managed identity differ.' }
+  if (-not (Test-DeviceCleanupString $outputs.AUTOMATION_ACCOUNT_PRINCIPAL_ID.value $principalId OrdinalIgnoreCase)) { throw 'ARM output and live Automation managed identity differ.' }
 
   $before = [ordered]@{}
   foreach ($key in $inventory.assets.Keys) {
     $asset = $inventory.assets[$key]
     if ($mask.Contains($key)) { $before[$key] = $asset }
     elseif ($key -in @('g', 'a', 'v', 'w') -and
-        ($asset.tags.'device-cleanup-inert-install' -cne '1' -or $asset.tags.'device-cleanup-deployment' -cne $deploymentName)) {
+        (-not (Test-DeviceCleanupString $asset.tags.'device-cleanup-inert-install' '1') -or
+         -not (Test-DeviceCleanupString $asset.tags.'device-cleanup-deployment' $deploymentName))) {
       throw "Cannot bind newly created resource '$($asset.id)' to the exact successful deployment."
     }
   }
@@ -335,13 +342,14 @@ function Get-DeviceCleanupPostReview {
   }
   $cadence = Get-DeviceCleanupCadence $inventory.assets.s
   if (-not $mask.Contains('s') -and (
-      $cadence.enabled -ne $true -or $cadence.frequency -ne $values.cleanupScheduleFrequency -or
-      $cadence.interval -ne $values.cleanupScheduleInterval -or $cadence.timeZone -ne $values.cleanupScheduleTimeZone -or
+      -not $cadence.enabled -or $cadence.interval -ne $values.cleanupScheduleInterval -or
+      -not (Test-DeviceCleanupString $cadence.frequency $values.cleanupScheduleFrequency OrdinalIgnoreCase) -or
+      -not (Test-DeviceCleanupString $cadence.timeZone $values.cleanupScheduleTimeZone OrdinalIgnoreCase) -or
       [datetimeoffset] $cadence.startTime -ne [datetimeoffset] $outputs.CLEANUP_SCHEDULE_START_TIME.value -or $cadence.advancedSchedule)) {
     throw "The new schedule differs from the live ARM configuration. $DeviceCleanupMigration"
   }
   $review = Get-DeviceCleanupReview $context $intent @{ target = $target; assets = $before; mask = $mask; link = $inventory.link }
-  if ($review.plan.reviewReference -cne $approval) { throw "The reviewed target, published version or effective intent changed. Repeat the preview. $DeviceCleanupMigration" }
+  if (-not [string]::Equals($review.plan.reviewReference, $approval, [StringComparison]::Ordinal)) { throw "The reviewed target, published version or effective intent changed. Repeat the preview. $DeviceCleanupMigration" }
   return @{ inventory = $inventory; review = $review; principalId = $principalId; cadence = $cadence }
 }
 
@@ -368,7 +376,8 @@ for ($attempt = 0; $attempt -lt 12; $attempt++) {
     Start-Sleep -Seconds 5
   }
 }
-if ($principal.id -ne $principalId -or $principal.servicePrincipalType -ne 'ManagedIdentity') {
+if (-not (Test-DeviceCleanupString $principal.id $principalId OrdinalIgnoreCase) -or
+    -not (Test-DeviceCleanupString $principal.servicePrincipalType 'ManagedIdentity' OrdinalIgnoreCase)) {
   throw 'Entra did not return the exact system-assigned managed identity.'
 }
 $graphSp = Get-ServicePrincipalInfo -AppId '00000003-0000-0000-c000-000000000000'
@@ -379,9 +388,12 @@ $existingAssignments = [System.Collections.ArrayList]::new()
 foreach ($assignment in @(Get-DeviceCleanupAssignments $principalId)) { [void] $existingAssignments.Add($assignment) }
 # Run the same review again after the slow reads and immediately before the first mutation.
 $verifiedContext = Get-DeviceCleanupContext
-if (($verifiedContext | ConvertTo-Json -Compress) -cne ($context | ConvertTo-Json -Compress)) { throw 'Azure CLI context changed after review.' }
+if (-not [string]::Equals(
+    ($verifiedContext | ConvertTo-Json -Compress), ($context | ConvertTo-Json -Compress), [StringComparison]::Ordinal)) {
+  throw 'Azure CLI context changed after review.'
+}
 $verified = Get-DeviceCleanupPostReview
-if ($verified.principalId -ne $principalId) { throw 'The Automation managed identity changed before provisioning.' }
+if (-not (Test-DeviceCleanupString $verified.principalId $principalId OrdinalIgnoreCase)) { throw 'The Automation managed identity changed before provisioning.' }
 $inventory = $verified.inventory
 $review = $verified.review
 $cadence = $verified.cadence
