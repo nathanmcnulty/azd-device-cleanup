@@ -20,16 +20,25 @@ if ($CheckInertPilotParameters) {
     intuneDynamicGroupEnabled = $false
     defenderDynamicGroupEnabled = $false
   }
+  $templateMappings = @{
+    disableEnabled = '${DEVICE_CLEANUP_EFFECTIVE_DEVICE_DISABLE_ENABLED}'
+    deleteEnabled = '${DEVICE_CLEANUP_EFFECTIVE_DEVICE_DELETE_ENABLED}'
+    intuneCheckInExtensionAttributeNumber = '${DEVICE_CLEANUP_EFFECTIVE_INTUNE_CHECKIN_ATTRIBUTE_NUMBER}'
+    defenderCheckInExtensionAttributeNumber = '${DEVICE_CLEANUP_EFFECTIVE_DEFENDER_CHECKIN_ATTRIBUTE_NUMBER}'
+  }
   foreach ($name in $expected.Keys) {
     $parameter = $template['parameters'][$name]
     if ($parameter -is [System.Collections.IDictionary]) {
       $value = $parameter['value']
       $validType = if ($expected[$name] -is [bool]) { $value -is [bool] } else { $value -is [long] -or $value -is [int] }
-      if ($validType -and $value -eq $expected[$name]) {
+      $newEnvironmentDefault = $value -is [string] -and $value -ceq $templateMappings[$name]
+      $noDerivedGroup = $name -in @('intuneDynamicGroupEnabled', 'defenderDynamicGroupEnabled') -and $value -is [bool] -and
+        -not ($template['parameters'][$name.Replace('Enabled', 'Rule')] ?? @{})['value']
+      if (($validType -and $value -eq $expected[$name]) -or $newEnvironmentDefault -or $noDerivedGroup) {
         continue
       }
     }
-    throw "Inert pilot requires '$name' to have the literal JSON value $($expected[$name] | ConvertTo-Json -Compress) in infra/main.parameters.json."
+    throw "Inert pilot requires '$name' to resolve to the safe value $($expected[$name] | ConvertTo-Json -Compress) in infra/main.parameters.json."
   }
   Write-Output 'Inert pilot parameters verified locally.'
   return

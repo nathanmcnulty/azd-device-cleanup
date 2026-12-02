@@ -119,12 +119,18 @@ Describe 'Offline inert pilot parameter check' {
         @{ name = 'intuneCheckInExtensionAttributeNumber'; value = 14 },
         @{ name = 'defenderCheckInExtensionAttributeNumber'; value = 15 },
         @{ name = 'intuneCheckInExtensionAttributeNumber'; value = '0' },
-        @{ name = 'defenderDynamicGroupEnabled'; value = $true },
+        @{ name = 'defenderDynamicGroupRule'; value = 'custom' },
         @{ name = 'disableEnabled'; value = @($false) },
         @{ name = 'intuneCheckInExtensionAttributeNumber'; value = @(0) }
     ) {
         $template.parameters[$name].value = $value
         $template | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $parametersPath
-        { & $check -CheckInertPilotParameters } | Should -Throw "*Inert pilot requires '$name'*"
+        $expectedName = $name
+        if ($name -eq 'defenderDynamicGroupRule') {
+            $template.parameters.defenderDynamicGroupEnabled.value = $true
+            $template | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $parametersPath
+            $expectedName = 'defenderDynamicGroupEnabled'
+        }
+        { & $check -CheckInertPilotParameters } | Should -Throw "*Inert pilot requires '$expectedName'*"
     }
 }

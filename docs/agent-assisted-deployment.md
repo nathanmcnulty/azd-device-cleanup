@@ -4,7 +4,7 @@ An agent can inspect prerequisites, initialize the template, explain configurati
 
 ## Safe workflow
 
-1. Ask the agent to inspect the repository and summarize the default behavior. Confirm it identifies that device disabling is enabled by default.
+1. Ask the agent to inspect the repository and summarize the default behavior. Confirm it identifies that a fresh environment defaults both action flags to false and both attribute slots to zero.
 2. Confirm the selected Azure CLI account, tenant, subscription, and cloud.
 3. For an inert pilot, have the agent initialize the template without deploying:
 
@@ -12,7 +12,7 @@ An agent can inspect prerequisites, initialize the template, explain configurati
    azd init -t nathanmcnulty/azd-device-cleanup
    ```
 
-4. Use a new environment. Set `disableEnabled=false`, `deleteEnabled=false`, and both check-in extension-attribute slots to zero. Disable both attribute-driven dynamic groups. Run the offline parameter check before authorizing deployment. [Exact settings and command](configuration.md#safe-pilot)
+4. Use a new environment. Review the first-run defaults and run the offline parameter check before authorizing deployment. [Exact settings and command](configuration.md#review-and-activate)
 5. Review the exact exclusion and recovery group choice, extension-attribute slots, thresholds, notification destination, and cleanup behavior.
 6. Explicitly authorize `azd up` before the agent runs it. Have a **Global Administrator or Privileged Role Administrator** complete or pre-stage Microsoft Graph app-role consent, then complete normal browser or operating-system authentication for the deployment operator yourself.
 7. Verify the four effective action and slot values on the new schedule link before its first occurrence. Populate the exclusion group, then run `scripts/preflight.ps1` and review the safe job and authoritative portal state.

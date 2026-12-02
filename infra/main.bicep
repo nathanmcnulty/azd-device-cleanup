@@ -76,8 +76,8 @@ param deviceDisableAfterDays int = 90
 @description('Delete already-disabled devices that have not signed in for at least this many days.')
 param deviceDeleteAfterDays int = 120
 
-@description('Default true so stale devices are disabled automatically after the configured threshold.')
-param disableEnabled bool = true
+@description('Explicitly enable scheduled disabling after reviewing stale-device candidates.')
+param disableEnabled bool = false
 
 @minValue(1)
 @description('Abort a disabling run when the number of disable candidates exceeds this limit. A manual one-off run can override only by supplying the exact observed count.')
@@ -93,7 +93,7 @@ param deleteEnabled bool = false
 @minValue(0)
 @maxValue(15)
 @description('Device extensionAttribute slot used for the derived Intune check-in value. Set to 0 to disable this enrichment.')
-param intuneCheckInExtensionAttributeNumber int = 14
+param intuneCheckInExtensionAttributeNumber int = 0
 
 @description('Collect the bounded Intune managed-device primary-user relationship only while archiving a delete candidate.')
 param primaryArchiveUserCollectionEnabled bool = false
@@ -101,7 +101,7 @@ param primaryArchiveUserCollectionEnabled bool = false
 @minValue(0)
 @maxValue(15)
 @description('Device extensionAttribute slot used for the derived Defender for Endpoint check-in value. Set to 0 to disable this enrichment.')
-param defenderCheckInExtensionAttributeNumber int = 15
+param defenderCheckInExtensionAttributeNumber int = 0
 
 @description('Optional object ID of an existing Microsoft Entra security group whose device members should be excluded from disable/delete actions. Leave empty to create or reuse a group by name.')
 param exclusionDeviceGroupObjectId string = ''

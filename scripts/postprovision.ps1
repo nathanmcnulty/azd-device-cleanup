@@ -1,5 +1,6 @@
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'PermissionRequirements.ps1')
+. (Join-Path $PSScriptRoot 'DeploymentIntent.ps1')
 
 function Assert-NativeCommandSucceeded {
   param(
@@ -721,6 +722,27 @@ function Sync-GraphAppRoleAssignments {
 }
 
 Ensure-AzureCli
+$subscriptionId = Get-RequiredEnvironmentValue -Name 'AZURE_SUBSCRIPTION_ID'
+$tenantId = Get-RequiredEnvironmentValue -Name 'AZURE_TENANT_ID'
+$resourceGroupName = Get-RequiredEnvironmentValue -Name 'AZURE_RESOURCE_GROUP'
+$automationAccountName = Get-RequiredEnvironmentValue -Name 'AUTOMATION_ACCOUNT_NAME'
+$runbookName = Get-RequiredEnvironmentValue -Name 'AUTOMATION_RUNBOOK_NAME'
+$scheduleName = Get-RequiredEnvironmentValue -Name 'AUTOMATION_SCHEDULE_NAME'
+$selectedAccount = Invoke-DeviceCleanupAzureRead -Arguments @('account', 'show')
+$cloud = Invoke-DeviceCleanupAzureRead -Arguments @('cloud', 'show')
+if ($selectedAccount.id -ne $subscriptionId -or $selectedAccount.tenantId -ne $tenantId -or
+    $selectedAccount.environmentName -ne $cloud.name -or $cloud.name -ne 'AzureCloud') {
+  throw 'The selected Azure CLI account does not match the provisioned subscription, tenant and cloud.'
+}
+
+$accountId = "/subscriptions/$subscriptionId/resourceGroups/$resourceGroupName/providers/Microsoft.Automation/automationAccounts/$automationAccountName"
+$existingLink = Get-DeviceCleanupScheduleLink $accountId $cloud.endpoints.resourceManager $runbookName $scheduleName
+$desiredWrites = @{}
+foreach ($setting in $DeviceCleanupSettings.Values) {
+  $desiredWrites[$setting.job] = ConvertTo-DeviceCleanupSetting (Get-RequiredEnvironmentValue -Name $setting.key) $setting
+}
+$replaceLink = $existingLink -and (Test-DeviceCleanupScheduleChange $existingLink.properties.parameters $desiredWrites)
+
 Ensure-AutomationExtension
 Ensure-AzAutomationModule
 Wait-ForServicePrincipal -PrincipalId $principalId
@@ -750,15 +772,7 @@ else {
   ) -ExistingAssignments $existingAssignments
 }
 
-$subscriptionId = Get-RequiredEnvironmentValue -Name 'AZURE_SUBSCRIPTION_ID'
-$tenantId = Get-RequiredEnvironmentValue -Name 'AZURE_TENANT_ID'
-$null = az account set --subscription $subscriptionId --only-show-errors
-Assert-NativeCommandSucceeded -Description "Selecting Azure subscription '$subscriptionId'"
 $environmentName = Get-RequiredEnvironmentValue -Name 'AZURE_ENV_NAME'
-$resourceGroupName = Get-RequiredEnvironmentValue -Name 'AZURE_RESOURCE_GROUP'
-$automationAccountName = Get-RequiredEnvironmentValue -Name 'AUTOMATION_ACCOUNT_NAME'
-$runbookName = Get-RequiredEnvironmentValue -Name 'AUTOMATION_RUNBOOK_NAME'
-$scheduleName = Get-RequiredEnvironmentValue -Name 'AUTOMATION_SCHEDULE_NAME'
 $keyVaultName = Get-RequiredEnvironmentValue -Name 'DEVICE_ARCHIVE_KEY_VAULT_NAME'
 $secretNamePrefix = Get-RequiredEnvironmentValue -Name 'DEVICE_SECRET_PREFIX'
 $deviceDisableAfterDays = Get-RequiredEnvironmentValue -Name 'DEVICE_DISABLE_AFTER_DAYS'
@@ -848,6 +862,11 @@ $renderedRunbookPath = Get-RenderedRunbookPath -RunbookTemplatePath $runbookTemp
 try {
   Connect-AzPowerShellFromCli -SubscriptionId $subscriptionId -TenantId $tenantId
 
+  if ($replaceLink) {
+    az resource delete --ids $existingLink.id --only-show-errors | Out-Null
+    Assert-NativeCommandSucceeded -Description "Removing the previous schedule link for '$runbookName'. If a resource lock blocks unlinking, follow the configuration guide before retrying"
+  }
+
   az automation runbook replace-content `
     --automation-account-name $automationAccountName `
     --resource-group $resourceGroupName `
@@ -865,37 +884,8 @@ try {
     --only-show-errors | Out-Null
   Assert-NativeCommandSucceeded -Description "Publishing Automation runbook '$runbookName'"
 
-  $existingScheduledRunbook = Get-AzAutomationScheduledRunbook `
-    -ResourceGroupName $resourceGroupName `
-    -AutomationAccountName $automationAccountName `
-    -RunbookName $runbookName `
-    -ScheduleName $scheduleName `
-    -ErrorAction SilentlyContinue
-
-  if ($null -eq $existingScheduledRunbook) {
-    Register-AzAutomationScheduledRunbook `
-      -ResourceGroupName $resourceGroupName `
-      -AutomationAccountName $automationAccountName `
-      -RunbookName $runbookName `
-      -ScheduleName $scheduleName `
-      -Parameters @{
-        keyvaultName = $keyVaultName
-        SecretNamePrefix = $secretNamePrefix
-        DisableAfterDays = $deviceDisableAfterDays
-        DeleteAfterDays = $deviceDeleteAfterDays
-        MaxDisableCount = $deviceMaxDisableCount
-        MaxDeleteCount = $deviceMaxDeleteCount
-        DisableEnabled = $deviceDisableEnabled
-        DeleteEnabled = $deviceDeleteEnabled
-        IntuneCheckInAttributeNumber = $intuneCheckInAttributeNumber
-        PrimaryArchiveUserCollectionEnabled = $primaryArchiveUserCollectionEnabled
-        DefenderCheckInAttributeNumber = $defenderCheckInAttributeNumber
-        AdvancedHuntingEnabled = $advancedHuntingEnabled
-        AdvancedHuntingLookbackDays = $advancedHuntingLookbackDays
-      } | Out-Null
-  }
-
-  if (ConvertTo-BooleanValue -Name 'INTUNE_DYNAMIC_GROUP_ENABLED' -Value $intuneDynamicGroupEnabled) {
+  if ((ConvertTo-BooleanValue -Name 'INTUNE_DYNAMIC_GROUP_ENABLED' -Value $intuneDynamicGroupEnabled) -and
+      ([int] $intuneCheckInAttributeNumber -gt 0 -or $intuneDynamicGroupRule)) {
     $resolvedIntuneGroupName = $intuneDynamicGroupName
     if ([string]::IsNullOrWhiteSpace($resolvedIntuneGroupName)) {
       $resolvedIntuneGroupName = Get-DefaultDynamicGroupName -EnvironmentName $environmentName -SourceLabel 'Intune'
@@ -912,7 +902,8 @@ try {
       -Description "Managed by azd-device-cleanup environment '$environmentName'. Default purpose: devices whose Intune-derived extension attribute is stale. Membership rule: $resolvedIntuneGroupRule"
   }
 
-  if (ConvertTo-BooleanValue -Name 'DEFENDER_DYNAMIC_GROUP_ENABLED' -Value $defenderDynamicGroupEnabled) {
+  if ((ConvertTo-BooleanValue -Name 'DEFENDER_DYNAMIC_GROUP_ENABLED' -Value $defenderDynamicGroupEnabled) -and
+      ([int] $defenderCheckInAttributeNumber -gt 0 -or $defenderDynamicGroupRule)) {
     $resolvedDefenderGroupName = $defenderDynamicGroupName
     if ([string]::IsNullOrWhiteSpace($resolvedDefenderGroupName)) {
       $resolvedDefenderGroupName = Get-DefaultDynamicGroupName -EnvironmentName $environmentName -SourceLabel 'Defender'
@@ -929,6 +920,36 @@ try {
       -Description "Managed by azd-device-cleanup environment '$environmentName'. Default purpose: devices whose Defender-derived extension attribute is stale. Membership rule: $resolvedDefenderGroupRule"
   }
 
+  if (-not $existingLink -or $replaceLink) {
+    $parameters = Get-DeviceCleanupLinkParameterMap $existingLink.properties.parameters @{
+      keyvaultName = $keyVaultName
+      SecretNamePrefix = $secretNamePrefix
+      DisableAfterDays = $deviceDisableAfterDays
+      DeleteAfterDays = $deviceDeleteAfterDays
+      MaxDisableCount = $deviceMaxDisableCount
+      MaxDeleteCount = $deviceMaxDeleteCount
+      DisableEnabled = ([string] $desiredWrites.DisableEnabled).ToLowerInvariant()
+      DeleteEnabled = ([string] $desiredWrites.DeleteEnabled).ToLowerInvariant()
+      IntuneCheckInAttributeNumber = ([string] $desiredWrites.IntuneCheckInAttributeNumber).ToLowerInvariant()
+      PrimaryArchiveUserCollectionEnabled = $primaryArchiveUserCollectionEnabled
+      DefenderCheckInAttributeNumber = ([string] $desiredWrites.DefenderCheckInAttributeNumber).ToLowerInvariant()
+      AdvancedHuntingEnabled = $advancedHuntingEnabled
+      AdvancedHuntingLookbackDays = $advancedHuntingLookbackDays
+    }
+    Register-AzAutomationScheduledRunbook `
+      -ResourceGroupName $resourceGroupName `
+      -AutomationAccountName $automationAccountName `
+      -RunbookName $runbookName `
+      -ScheduleName $scheduleName `
+      -Parameters $parameters `
+      -ErrorAction Stop | Out-Null
+  }
+
+  $verifiedLink = Get-DeviceCleanupScheduleLink $accountId $cloud.endpoints.resourceManager $runbookName $scheduleName
+  if (-not $verifiedLink -or (Test-DeviceCleanupScheduleChange $verifiedLink.properties.parameters $desiredWrites)) {
+    throw 'Could not verify the effective schedule link. Review the linked Automation parameters before running any device writes.'
+  }
+
   if ($deleteLockIsEnabled) {
     Ensure-DeleteLock -SubscriptionId $subscriptionId -ResourceGroupName $resourceGroupName
   }
@@ -938,3 +959,15 @@ finally {
 }
 
 Write-Host "Runbook '$runbookName' published and linked to schedule '$scheduleName'. ExclusionGroup='$resolvedExclusionGroupName' ($resolvedExclusionGroupId); RecoveryGroup='$($resolvedRecoveryGroup.displayName)' ($($resolvedRecoveryGroup.id))."
+Write-Output ('DEVICE_CLEANUP_APPLIED ' + ([ordered]@{
+  schemaVersion = 1
+  tenantId = $tenantId
+  subscriptionId = $subscriptionId
+  resourceGroup = $resourceGroupName
+  automationAccount = $automationAccountName
+  runbook = $runbookName
+  schedule = $scheduleName
+  scheduleLink = if ($replaceLink) { 'replaced' } elseif ($existingLink) { 'retained' } else { 'created' }
+  exclusionGroupObjectId = $resolvedExclusionGroupId
+  settings = $desiredWrites
+} | ConvertTo-Json -Depth 4 -Compress))

@@ -5,7 +5,7 @@
     "_generator": {
       "name": "bicep",
       "version": "0.42.1.51946",
-      "templateHash": "5716547085173477779"
+      "templateHash": "4428514094971287566"
     }
   },
   "parameters": {
@@ -162,9 +162,9 @@
     },
     "disableEnabled": {
       "type": "bool",
-      "defaultValue": true,
+      "defaultValue": false,
       "metadata": {
-        "description": "Default true so stale devices are disabled automatically after the configured threshold."
+        "description": "Explicitly enable scheduled disabling after reviewing stale-device candidates."
       }
     },
     "maxDisableCount": {
@@ -192,7 +192,7 @@
     },
     "intuneCheckInExtensionAttributeNumber": {
       "type": "int",
-      "defaultValue": 14,
+      "defaultValue": 0,
       "minValue": 0,
       "maxValue": 15,
       "metadata": {
@@ -208,7 +208,7 @@
     },
     "defenderCheckInExtensionAttributeNumber": {
       "type": "int",
-      "defaultValue": 15,
+      "defaultValue": 0,
       "minValue": 0,
       "maxValue": 15,
       "metadata": {
