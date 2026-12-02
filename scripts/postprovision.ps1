@@ -1,5 +1,6 @@
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'PermissionRequirements.ps1')
+. (Join-Path $PSScriptRoot 'DeploymentIntent.ps1')
 
 function Assert-NativeCommandSucceeded {
   param(
@@ -12,131 +13,10 @@ function Assert-NativeCommandSucceeded {
   }
 }
 
-function Get-AzdEnvironmentValues {
-  param(
-    [Parameter(Mandatory = $true)]
-    [string] $RepositoryRoot
-  )
-
-  Push-Location $RepositoryRoot
-  try {
-    $values = @{}
-    foreach ($line in @(azd env get-values 2>$null)) {
-      if ($line -match '^([A-Z0-9_]+)=(.*)$') {
-        $name = $matches[1]
-        $value = $matches[2].Trim()
-        if ($value.StartsWith('"') -and $value.EndsWith('"')) {
-          $value = $value.Substring(1, $value.Length - 2)
-        }
-
-        $values[$name] = $value
-      }
-    }
-
-    return $values
-  }
-  finally {
-    Pop-Location
-  }
-}
-
-function Get-RequiredEnvironmentValue {
-  param(
-    [Parameter(Mandatory = $true)]
-    [string] $Name
-  )
-
-  $value = [Environment]::GetEnvironmentVariable($Name)
-  if ([string]::IsNullOrWhiteSpace($value) -and $null -eq $script:AzdEnvironmentValues) {
-    $script:AzdEnvironmentValues = Get-AzdEnvironmentValues -RepositoryRoot (Resolve-Path (Join-Path $PSScriptRoot '..'))
-  }
-
-  if ([string]::IsNullOrWhiteSpace($value) -and $null -ne $script:AzdEnvironmentValues -and $script:AzdEnvironmentValues.ContainsKey($Name)) {
-    $value = $script:AzdEnvironmentValues[$Name]
-  }
-
-  if ([string]::IsNullOrWhiteSpace($value)) {
-    throw "Required environment value '$Name' is missing. Make sure azd provision completed successfully."
-  }
-
-  return $value
-}
-
-function Get-OptionalEnvironmentValue {
-  param(
-    [Parameter(Mandatory = $true)]
-    [string] $Name,
-    [string] $Default = ''
-  )
-
-  $value = [Environment]::GetEnvironmentVariable($Name)
-  if ($null -eq $value -and $null -eq $script:AzdEnvironmentValues) {
-    $script:AzdEnvironmentValues = Get-AzdEnvironmentValues -RepositoryRoot (Resolve-Path (Join-Path $PSScriptRoot '..'))
-  }
-
-  if ($null -eq $value -and $null -ne $script:AzdEnvironmentValues -and $script:AzdEnvironmentValues.ContainsKey($Name)) {
-    $value = $script:AzdEnvironmentValues[$Name]
-  }
-
-  if ([string]::IsNullOrWhiteSpace($value)) {
-    return $Default
-  }
-
-  return $value
-}
-
-function ConvertTo-BooleanValue {
-  param(
-    [Parameter(Mandatory = $true)]
-    [AllowEmptyString()]
-    [string] $Value,
-    [Parameter(Mandatory = $true)]
-    [string] $Name
-  )
-
-  switch ($Value.Trim().ToLowerInvariant()) {
-    '1' { return $true }
-    '0' { return $false }
-    'true' { return $true }
-    'false' { return $false }
-    'yes' { return $true }
-    'no' { return $false }
-    default { throw "Environment value '$Name' must be a boolean. Current value: '$Value'." }
-  }
-}
-
-function Ensure-AzureCli {
-  if (-not (Get-Command az -ErrorAction SilentlyContinue)) {
-    throw 'Azure CLI is required for postprovision steps.'
-  }
-}
-
-function Ensure-AzAutomationModule {
-  if (-not (Get-Module -ListAvailable -Name Az.Automation)) {
-    Install-Module Az.Automation -Scope CurrentUser -Force -AllowClobber -ErrorAction Stop
-  }
-
-  Import-Module Az.Automation -ErrorAction Stop
-}
-
-function Ensure-AutomationExtension {
-  az extension add --name automation --upgrade --only-show-errors | Out-Null
-  Assert-NativeCommandSucceeded -Description 'Installing or updating the Azure Automation CLI extension'
-}
-
-function Get-RunbookContentPath {
-  $repoRoot = Resolve-Path (Join-Path $PSScriptRoot '..')
-  $path = Join-Path $repoRoot 'runbooks/DeviceCleanup.ps1'
-
-  if (-not (Test-Path -LiteralPath $path)) {
-    throw "Runbook content file was not found at '$path'."
-  }
-
-  return (Resolve-Path $path).Path
-}
-
 function Get-GraphAccessToken {
-  az account get-access-token --resource-type ms-graph --query accessToken --output tsv --only-show-errors
+  $token = az account get-access-token --subscription $context.subscriptionId --resource-type ms-graph --query accessToken --output tsv --only-show-errors
+  Assert-NativeCommandSucceeded -Description 'Obtaining the Graph token for the verified subscription'
+  return $token
 }
 
 function Invoke-GraphJson {
@@ -158,75 +38,24 @@ function Invoke-GraphJson {
     Uri = $Url
     Headers = $headers
     ErrorAction = 'Stop'
+    MaximumRedirection = 0
   }
 
   if ($PSBoundParameters.ContainsKey('Body')) {
     $request.Body = $Body | ConvertTo-Json -Depth 10 -Compress
   }
 
-  Invoke-RestMethod @request
+  try { Invoke-RestMethod @request }
+  catch {
+    if ($_.Exception.Response -and [int] $_.Exception.Response.StatusCode -eq 404) { throw }
+    throw "Graph could not verify or complete the requested $Method operation. Review tenant consent and access."
+  }
 }
 
 function Get-ArmAccessToken {
-  az account get-access-token --resource https://management.azure.com/ --query accessToken --output tsv --only-show-errors
-}
-
-function Get-LogicAppCallbackUrl {
-  param(
-    [Parameter(Mandatory = $true)]
-    [string] $SubscriptionId,
-    [Parameter(Mandatory = $true)]
-    [string] $ResourceGroupName,
-    [Parameter(Mandatory = $true)]
-    [string] $WorkflowName
-  )
-
-  $url = "https://management.azure.com/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroupName/providers/Microsoft.Logic/workflows/$WorkflowName/triggers/manual/listCallbackUrl?api-version=2019-05-01"
-  $response = az rest --method post --url $url --output json --only-show-errors | ConvertFrom-Json
-  if ($null -eq $response -or [string]::IsNullOrWhiteSpace($response.value)) {
-    throw "Unable to resolve the callback URL for Logic App workflow '$WorkflowName'."
-  }
-
-  return $response.value
-}
-
-function Get-DefaultDynamicGroupName {
-  param(
-    [Parameter(Mandatory = $true)]
-    [string] $EnvironmentName,
-    [Parameter(Mandatory = $true)]
-    [string] $SourceLabel
-  )
-
-  return "$EnvironmentName - $SourceLabel stale devices"
-}
-
-function Get-DefaultExclusionGroupName {
-  param(
-    [Parameter(Mandatory = $true)]
-    [string] $EnvironmentName
-  )
-
-  return "$EnvironmentName - Device cleanup exclusions"
-}
-
-function Get-DefaultRecoveryGroupName {
-  return 'device-cleanup-recovery'
-}
-
-function Get-DefaultDynamicGroupRule {
-  param(
-    [Parameter(Mandatory = $true)]
-    [int] $AttributeNumber,
-    [Parameter(Mandatory = $true)]
-    [string] $SourceLabel
-  )
-
-  if ($AttributeNumber -le 0) {
-    throw "A positive extensionAttribute slot is required to derive the default $SourceLabel dynamic group rule."
-  }
-
-  return "device.extensionAttribute$AttributeNumber -startsWith `"Stale|`""
+  $token = az account get-access-token --subscription $context.subscriptionId --resource https://management.azure.com/ --query accessToken --output tsv --only-show-errors
+  Assert-NativeCommandSucceeded -Description 'Obtaining the ARM token for the verified subscription'
+  return $token
 }
 
 function Get-GroupMailNickname {
@@ -251,282 +80,6 @@ function Get-GroupMailNickname {
   }
 
   return $nickname
-}
-
-function Get-ExistingGroupByDisplayName {
-  param(
-    [Parameter(Mandatory = $true)]
-    [string] $DisplayName
-  )
-
-  $escapedDisplayName = $DisplayName.Replace("'", "''")
-  $filter = [Uri]::EscapeDataString("displayName eq '$escapedDisplayName'")
-  $response = Invoke-GraphJson `
-    -Method 'GET' `
-    -Url "https://graph.microsoft.com/v1.0/groups?`$filter=$filter&`$select=id,displayName,description,membershipRule,membershipRuleProcessingState,groupTypes,mailEnabled,mailNickname,securityEnabled"
-
-  return @($response.value | Where-Object { $_.displayName -eq $DisplayName })
-}
-
-function Get-GroupById {
-  param(
-    [Parameter(Mandatory = $true)]
-    [string] $GroupId
-  )
-
-  return Invoke-GraphJson `
-    -Method 'GET' `
-    -Url "https://graph.microsoft.com/v1.0/groups/${GroupId}?`$select=id,displayName,description,membershipRule,membershipRuleProcessingState,groupTypes,mailEnabled,mailNickname,securityEnabled"
-}
-
-function Ensure-AssignedSecurityGroup {
-  param(
-    [Parameter(Mandatory = $true)]
-    [string] $DisplayName,
-    [Parameter(Mandatory = $true)]
-    [string] $Description
-  )
-
-  $existingGroups = @(Get-ExistingGroupByDisplayName -DisplayName $DisplayName)
-  if ($existingGroups.Count -gt 1) {
-    throw "Found multiple Microsoft Entra groups named '$DisplayName'. Resolve the duplicate groups before continuing."
-  }
-
-  $mailNickname = Get-GroupMailNickname -DisplayName $DisplayName
-  if ($existingGroups.Count -eq 0) {
-    $createdGroup = Invoke-GraphJson `
-      -Method 'POST' `
-      -Url 'https://graph.microsoft.com/v1.0/groups' `
-      -Body @{
-        displayName = $DisplayName
-        description = $Description
-        mailEnabled = $false
-        mailNickname = $mailNickname
-        securityEnabled = $true
-      }
-
-    Write-Host "Created assigned security group '$DisplayName'."
-    return $createdGroup
-  }
-
-  $group = $existingGroups[0]
-  if (-not $group.securityEnabled -or $group.mailEnabled) {
-    throw "The existing group '$DisplayName' is not a security-only Microsoft Entra group."
-  }
-
-  if (@($group.groupTypes) -contains 'DynamicMembership') {
-    throw "The existing group '$DisplayName' uses dynamic membership. Use an assigned security group for cleanup exclusions."
-  }
-
-  if ($group.description -ne $Description) {
-    Invoke-GraphJson `
-      -Method 'PATCH' `
-      -Url "https://graph.microsoft.com/v1.0/groups/$($group.id)" `
-      -Body @{
-        description = $Description
-      } | Out-Null
-
-    $group = Get-GroupById -GroupId $group.id
-    Write-Host "Updated assigned security group '$DisplayName'."
-  }
-  else {
-    Write-Host "Assigned security group '$DisplayName' is already up to date."
-  }
-
-  return $group
-}
-
-function Resolve-ExclusionGroup {
-  param(
-    [Parameter(Mandatory = $true)]
-    [string] $EnvironmentName,
-    [AllowEmptyString()]
-    [string] $ConfiguredGroupId,
-    [AllowEmptyString()]
-    [string] $ConfiguredGroupName
-  )
-
-  if (-not [string]::IsNullOrWhiteSpace($ConfiguredGroupId)) {
-    $group = Get-GroupById -GroupId $ConfiguredGroupId
-    if (-not $group.securityEnabled -or $group.mailEnabled) {
-      throw "The configured exclusion group '$ConfiguredGroupId' is not a security-only Microsoft Entra group."
-    }
-
-    if (@($group.groupTypes) -contains 'DynamicMembership') {
-      throw "The configured exclusion group '$ConfiguredGroupId' uses dynamic membership. Use an assigned security group for cleanup exclusions."
-    }
-
-    return $group
-  }
-
-  $resolvedGroupName = $ConfiguredGroupName
-  if ([string]::IsNullOrWhiteSpace($resolvedGroupName)) {
-    $resolvedGroupName = Get-DefaultExclusionGroupName -EnvironmentName $EnvironmentName
-  }
-
-  return Ensure-AssignedSecurityGroup `
-    -DisplayName $resolvedGroupName `
-    -Description "Managed by azd-device-cleanup environment '$EnvironmentName'. Add device objects that should be excluded from disable and delete actions."
-}
-
-function Resolve-RecoveryGroup {
-  param(
-    [Parameter(Mandatory = $true)]
-    [string] $EnvironmentName,
-    [AllowEmptyString()]
-    [string] $ConfiguredGroupId,
-    [AllowEmptyString()]
-    [string] $ConfiguredGroupName
-  )
-
-  if (-not [string]::IsNullOrWhiteSpace($ConfiguredGroupId)) {
-    $group = Get-GroupById -GroupId $ConfiguredGroupId
-    if (-not $group.securityEnabled -or $group.mailEnabled) {
-      throw "The configured recovery group '$ConfiguredGroupId' is not a security-only Microsoft Entra group."
-    }
-
-    if (@($group.groupTypes) -contains 'DynamicMembership') {
-      throw "The configured recovery group '$ConfiguredGroupId' uses dynamic membership. Use an assigned security group for archive recovery access."
-    }
-
-    return $group
-  }
-
-  $resolvedGroupName = $ConfiguredGroupName
-  if ([string]::IsNullOrWhiteSpace($resolvedGroupName)) {
-    $resolvedGroupName = Get-DefaultRecoveryGroupName
-  }
-
-  return Ensure-AssignedSecurityGroup `
-    -DisplayName $resolvedGroupName `
-    -Description "Managed by azd-device-cleanup environment '$EnvironmentName'. Add authorized recovery operators who may read archived LAPS and BitLocker secrets."
-}
-
-function Ensure-KeyVaultSecretsUserAssignment {
-  param(
-    [Parameter(Mandatory = $true)]
-    [string] $SubscriptionId,
-    [Parameter(Mandatory = $true)]
-    [string] $VaultName,
-    [Parameter(Mandatory = $true)]
-    [string] $GroupObjectId
-  )
-
-  $vaultId = az keyvault show --subscription $SubscriptionId --name $VaultName --query id --output tsv --only-show-errors
-  Assert-NativeCommandSucceeded -Description "Resolving Key Vault '$VaultName'"
-
-  $existingAssignment = az role assignment list `
-    --subscription $SubscriptionId `
-    --assignee-object-id $GroupObjectId `
-    --scope $vaultId `
-    --role 'Key Vault Secrets User' `
-    --query '[0].id' `
-    --output tsv `
-    --only-show-errors
-  Assert-NativeCommandSucceeded -Description "Checking recovery group access on Key Vault '$VaultName'"
-
-  if (-not [string]::IsNullOrWhiteSpace($existingAssignment)) {
-    Write-Host "Recovery group already has 'Key Vault Secrets User' on '$VaultName'."
-    return
-  }
-
-  az role assignment create `
-    --subscription $SubscriptionId `
-    --assignee-object-id $GroupObjectId `
-    --assignee-principal-type Group `
-    --scope $vaultId `
-    --role 'Key Vault Secrets User' `
-    --only-show-errors | Out-Null
-  Assert-NativeCommandSucceeded -Description "Assigning Key Vault secret-read access to recovery group '$GroupObjectId'"
-  Write-Host "Assigned recovery group 'Key Vault Secrets User' on '$VaultName'."
-}
-
-function Ensure-DynamicDeviceGroup {
-  param(
-    [Parameter(Mandatory = $true)]
-    [string] $DisplayName,
-    [Parameter(Mandatory = $true)]
-    [string] $MembershipRule,
-    [Parameter(Mandatory = $true)]
-    [string] $Description
-  )
-
-  $existingGroups = @(Get-ExistingGroupByDisplayName -DisplayName $DisplayName)
-  if ($existingGroups.Count -gt 1) {
-    throw "Found multiple Microsoft Entra groups named '$DisplayName'. Resolve the duplicate groups before continuing."
-  }
-
-  $mailNickname = Get-GroupMailNickname -DisplayName $DisplayName
-  if ($existingGroups.Count -eq 0) {
-    Invoke-GraphJson `
-      -Method 'POST' `
-      -Url 'https://graph.microsoft.com/v1.0/groups' `
-      -Body @{
-        displayName = $DisplayName
-        description = $Description
-        groupTypes = @('DynamicMembership')
-        membershipRule = $MembershipRule
-        membershipRuleProcessingState = 'On'
-        mailEnabled = $false
-        mailNickname = $mailNickname
-        securityEnabled = $true
-      } | Out-Null
-
-    Write-Host "Created dynamic device group '$DisplayName'."
-    return
-  }
-
-  $group = $existingGroups[0]
-  if (-not $group.securityEnabled -or $group.mailEnabled) {
-    throw "The existing group '$DisplayName' is not a security-only Microsoft Entra group."
-  }
-
-  if (@($group.groupTypes) -notcontains 'DynamicMembership') {
-    throw "The existing group '$DisplayName' is not configured for dynamic membership."
-  }
-
-  $patch = @{}
-  if ($group.description -ne $Description) {
-    $patch.description = $Description
-  }
-
-  if ($group.membershipRule -ne $MembershipRule) {
-    $patch.membershipRule = $MembershipRule
-  }
-
-  if ($group.membershipRuleProcessingState -ne 'On') {
-    $patch.membershipRuleProcessingState = 'On'
-  }
-
-  if ($patch.Count -eq 0) {
-    Write-Host "Dynamic device group '$DisplayName' is already up to date."
-    return
-  }
-
-  Invoke-GraphJson `
-    -Method 'PATCH' `
-    -Url "https://graph.microsoft.com/v1.0/groups/$($group.id)" `
-    -Body $patch | Out-Null
-
-  Write-Host "Updated dynamic device group '$DisplayName'."
-}
-
-function Connect-AzPowerShellFromCli {
-  param(
-    [Parameter(Mandatory = $true)]
-    [string] $SubscriptionId,
-    [Parameter(Mandatory = $true)]
-    [string] $TenantId
-  )
-
-  Disable-AzContextAutosave -Scope Process | Out-Null
-  Connect-AzAccount `
-    -AccessToken (Get-ArmAccessToken) `
-    -AccountId 'AzureCliToken' `
-    -Subscription $SubscriptionId `
-    -Tenant $TenantId `
-    -SkipValidation `
-    -Force | Out-Null
 }
 
 function Ensure-DeleteLock {
@@ -557,50 +110,6 @@ function Ensure-DeleteLock {
     -ErrorAction Stop | Out-Null
 }
 
-function Get-RenderedRunbookPath {
-  param(
-    [Parameter(Mandatory = $true)]
-    [string] $RunbookTemplatePath,
-    [Parameter(Mandatory = $true)]
-    [hashtable] $Replacements
-  )
-
-  $content = Get-Content -LiteralPath $RunbookTemplatePath -Raw
-  foreach ($key in $Replacements.Keys) {
-    $content = $content.Replace($key, $Replacements[$key])
-  }
-
-  $tempFile = New-TemporaryFile
-  $renderedPath = [System.IO.Path]::ChangeExtension($tempFile.FullName, '.ps1')
-  Move-Item -LiteralPath $tempFile.FullName -Destination $renderedPath -Force
-  Set-Content -LiteralPath $renderedPath -Value $content -Encoding utf8
-  return $renderedPath
-}
-
-function Wait-ForServicePrincipal {
-  param(
-    [Parameter(Mandatory = $true)]
-    [string] $PrincipalId
-  )
-
-  for ($attempt = 1; $attempt -le 12; $attempt++) {
-    $principal = az ad sp show --id $PrincipalId --only-show-errors 2>$null
-    if ($LASTEXITCODE -eq 0 -and $principal) {
-      return
-    }
-
-    if ($attempt -eq 12) {
-      throw "Managed identity service principal $PrincipalId was not available in Microsoft Entra after waiting."
-    }
-
-    Start-Sleep -Seconds 10
-  }
-}
-
-$graphAppId = '00000003-0000-0000-c000-000000000000'
-$defenderAppId = 'fc780465-2017-40d4-a0c5-307022471b92'
-$principalId = Get-RequiredEnvironmentValue -Name 'AUTOMATION_ACCOUNT_PRINCIPAL_ID'
-
 function Get-ServicePrincipalInfo {
   param(
     [Parameter(Mandatory = $true)]
@@ -608,7 +117,8 @@ function Get-ServicePrincipalInfo {
   )
 
   $servicePrincipal = az ad sp show --id $AppId --query '{id:id,appId:appId,displayName:displayName,appRoles:appRoles}' --output json --only-show-errors | ConvertFrom-Json
-  if ($null -eq $servicePrincipal) {
+  Assert-NativeCommandSucceeded -Description "Resolving application '$AppId'"
+  if (-not (Test-DeviceCleanupString $servicePrincipal.appId $AppId OrdinalIgnoreCase) -or -not (Test-DeviceCleanupObjectId $servicePrincipal.id)) {
     throw "Could not resolve service principal for appId '$AppId'."
   }
 
@@ -628,16 +138,19 @@ function Ensure-AppRoleAssignments {
   )
 
   foreach ($permissionName in $PermissionNames) {
-    $appRole = $ResourceServicePrincipal.appRoles | Where-Object {
-      $_.value -eq $permissionName -and $_.allowedMemberTypes -contains 'Application'
-    } | Select-Object -First 1
-
-    if (-not $appRole) {
+    $matchingRoles = @($ResourceServicePrincipal.appRoles | Where-Object {
+      (Test-DeviceCleanupString $_.value $permissionName OrdinalIgnoreCase) -and [object]::Equals($_.isEnabled, $true) -and
+        $_.allowedMemberTypes -is [array] -and
+        ($_.allowedMemberTypes | Where-Object { Test-DeviceCleanupString $_ 'Application' OrdinalIgnoreCase } | Select-Object -First 1)
+    })
+    if ($matchingRoles.Count -ne 1 -or -not (Test-DeviceCleanupObjectId $matchingRoles[0].id)) {
       throw "Could not resolve app role '$permissionName' on resource '$($ResourceServicePrincipal.displayName)'."
     }
 
+    $appRole = $matchingRoles[0]
     $alreadyAssigned = $ExistingAssignments | Where-Object {
-      $_.resourceId -eq $ResourceServicePrincipal.id -and $_.appRoleId -eq $appRole.id
+      (Test-DeviceCleanupString $_.resourceId $ResourceServicePrincipal.id OrdinalIgnoreCase) -and
+        (Test-DeviceCleanupString $_.appRoleId $appRole.id OrdinalIgnoreCase)
     } | Select-Object -First 1
 
     if ($alreadyAssigned) {
@@ -651,10 +164,12 @@ function Ensure-AppRoleAssignments {
       appRoleId   = $appRole.id
     }
 
-    Invoke-GraphJson `
-      -Method 'POST' `
-      -Url "https://graph.microsoft.com/v1.0/servicePrincipals/$PrincipalId/appRoleAssignments" `
-      -Body $body | Out-Null
+    $created = Invoke-GraphJson -Method POST -Url "https://graph.microsoft.com/v1.0/servicePrincipals/$PrincipalId/appRoleAssignments" -Body $body
+    if (-not (Test-DeviceCleanupString $created.principalId $PrincipalId OrdinalIgnoreCase) -or
+        -not (Test-DeviceCleanupString $created.resourceId $ResourceServicePrincipal.id OrdinalIgnoreCase) -or
+        -not (Test-DeviceCleanupString $created.appRoleId $appRole.id OrdinalIgnoreCase)) {
+      throw "Graph did not confirm '$permissionName' on the exact managed identity."
+    }
 
     [void] $ExistingAssignments.Add([pscustomobject]@{
         resourceId = $ResourceServicePrincipal.id
@@ -665,276 +180,305 @@ function Ensure-AppRoleAssignments {
   }
 }
 
-function Remove-AppRoleAssignments {
-  param(
-    [Parameter(Mandatory = $true)]
-    [string] $PrincipalId,
-    [Parameter(Mandatory = $true)]
-    [object] $ResourceServicePrincipal,
-    [Parameter(Mandatory = $true)]
-    [string[]] $PermissionNames,
-    [Parameter(Mandatory = $true)][AllowEmptyCollection()]
-    [System.Collections.ArrayList] $ExistingAssignments
-  )
+function New-DeviceCleanupGroup {
+  param($Group)
 
-  foreach ($permissionName in $PermissionNames) {
-    $appRole = $ResourceServicePrincipal.appRoles | Where-Object {
-      $_.value -eq $permissionName -and $_.allowedMemberTypes -contains 'Application'
-    } | Select-Object -First 1
+  if ($Group.id) { return $Group.id }
+  $body = @{
+    displayName = $Group.name
+    description = $Group.description
+    mailNickname = Get-GroupMailNickname $Group.name
+    mailEnabled = $false
+    securityEnabled = $true
+  }
+  if ($Group.rule) {
+    $body.groupTypes = @('DynamicMembership')
+    $body.membershipRule = $Group.rule
+    $body.membershipRuleProcessingState = 'On'
+  }
+  $created = Invoke-GraphJson -Method 'POST' -Url 'https://graph.microsoft.com/v1.0/groups' -Body $body
+  if (-not (Test-DeviceCleanupOwnedGroup $created $Group)) {
+    throw "Could not verify the created Entra group '$($Group.name)'. $DeviceCleanupMigration"
+  }
+  return $created.id
+}
 
-    if (-not $appRole) {
-      continue
-    }
+function Ensure-DeviceCleanupVaultRole {
+  param($SubscriptionId, $VaultId, $ObjectId, $PrincipalType, $Role)
 
-    $matchingAssignments = @($ExistingAssignments | Where-Object {
-        $_.resourceId -eq $ResourceServicePrincipal.id -and $_.appRoleId -eq $appRole.id
-      })
-
-    foreach ($assignment in $matchingAssignments) {
-      Invoke-GraphJson `
-        -Method 'DELETE' `
-        -Url "https://graph.microsoft.com/v1.0/servicePrincipals/$PrincipalId/appRoleAssignments/$($assignment.id)" | Out-Null
-      Write-Host "Removed app role: $($ResourceServicePrincipal.displayName) / $permissionName"
+  $roleId = @{
+    'Key Vault Secrets Officer' = 'b86a8fe4-44ce-4948-aee5-eccb2c155cd7'
+    'Key Vault Secrets User' = '4633458b-17de-408a-b874-0445c86b69e6'
+  }[$Role]
+  $roleDefinitionId = "/subscriptions/$SubscriptionId/providers/Microsoft.Authorization/roleDefinitions/$roleId"
+  $query = @('role', 'assignment', 'list', '--subscription', $SubscriptionId, '--assignee-object-id', $ObjectId, '--scope', $VaultId, '--role', $roleId)
+  $assignments = Invoke-DeviceCleanupAzureRead $query
+  if ($assignments -isnot [array]) { throw "Could not verify '$Role' assignments on the exact vault." }
+  $matching = @($assignments | Where-Object {
+    (Test-DeviceCleanupString $_.scope $VaultId OrdinalIgnoreCase) -and
+      (Test-DeviceCleanupString $_.principalId $ObjectId OrdinalIgnoreCase) -and
+      (Test-DeviceCleanupString $_.roleDefinitionId $roleDefinitionId OrdinalIgnoreCase)
+  })
+  if ($matching.Count -eq 0) {
+    $result = az role assignment create --subscription $SubscriptionId --assignee-object-id $ObjectId `
+      --assignee-principal-type $PrincipalType --scope $VaultId --role $roleId --output json --only-show-errors
+    Assert-NativeCommandSucceeded -Description "Assigning '$Role' on the reviewed archive vault"
+    $created = $result | ConvertFrom-Json -AsHashtable
+    if (-not (Test-DeviceCleanupString $created.scope $VaultId OrdinalIgnoreCase) -or
+        -not (Test-DeviceCleanupString $created.principalId $ObjectId OrdinalIgnoreCase) -or
+        -not (Test-DeviceCleanupString $created.roleDefinitionId $roleDefinitionId OrdinalIgnoreCase)) {
+      throw "Could not verify '$Role' on the exact vault."
     }
   }
 }
 
-function Sync-GraphAppRoleAssignments {
-  param(
-    [Parameter(Mandatory = $true)][string] $PrincipalId,
-    [Parameter(Mandatory = $true)][object] $GraphServicePrincipal,
-    [Parameter(Mandatory = $true)][AllowEmptyCollection()][System.Collections.ArrayList] $ExistingAssignments,
-    [Parameter(Mandatory = $true)][int] $IntuneCheckInAttributeNumber,
-    [Parameter(Mandatory = $true)][bool] $PrimaryArchiveUserCollectionEnabled,
-    [Parameter(Mandatory = $true)][bool] $AdvancedHuntingEnabled
-  )
+function Invoke-DeviceCleanupAutomationWrite {
+  param($Path, $Method, $Body, $ContentType = 'application/json')
 
-  $permissionNames = @(Get-RequiredGraphPermissionNames -IntuneCheckInAttributeNumber $IntuneCheckInAttributeNumber -PrimaryArchiveUserCollectionEnabled $PrimaryArchiveUserCollectionEnabled -AdvancedHuntingEnabled $AdvancedHuntingEnabled)
-  Ensure-AppRoleAssignments -PrincipalId $PrincipalId -ResourceServicePrincipal $GraphServicePrincipal -PermissionNames $permissionNames -ExistingAssignments $ExistingAssignments
-  if (-not $AdvancedHuntingEnabled) {
-    Remove-AppRoleAssignments -PrincipalId $PrincipalId -ResourceServicePrincipal $GraphServicePrincipal -PermissionNames @('ThreatHunting.Read.All') -ExistingAssignments $ExistingAssignments
+  $headers = @{ Authorization = "Bearer $(Get-ArmAccessToken)" }
+  $request = @{
+    Uri = "https://management.azure.com${Path}?api-version=2024-10-23"
+    Method = $Method
+    Headers = $headers
+    MaximumRedirection = 0
   }
-  if ($IntuneCheckInAttributeNumber -le 0 -and -not $PrimaryArchiveUserCollectionEnabled) {
-    Remove-AppRoleAssignments -PrincipalId $PrincipalId -ResourceServicePrincipal $GraphServicePrincipal -PermissionNames @('DeviceManagementManagedDevices.Read.All') -ExistingAssignments $ExistingAssignments
+  if ($null -ne $Body) {
+    $request.Body = $Body
+    $request.ContentType = $ContentType
   }
-  return $permissionNames
+  try {
+    $response = Invoke-WebRequest @request
+    if ($response.StatusCode -ne 202) { return }
+    $location = [uri] @($response.Headers.Location)[0]
+    if ($location.GetLeftPart([System.UriPartial]::Authority) -ne 'https://management.azure.com' -or
+        -not $location.AbsolutePath.StartsWith("$Path/operationResults/", [StringComparison]::OrdinalIgnoreCase)) {
+      throw 'Unexpected Automation operation status URL.'
+    }
+    for ($attempt = 0; $attempt -lt 30; $attempt++) {
+      Start-Sleep -Seconds 5
+      $response = Invoke-WebRequest -Uri $location -Headers $headers -MaximumRedirection 0
+      if ($response.StatusCode -ne 202) { return }
+    }
+    throw 'Automation operation completion could not be confirmed.'
+  }
+  catch {
+    # Suppress request/response details, which can contain rendered runbook content.
+    throw "Automation could not confirm the requested operation at '$Path'. $DeviceCleanupMigration"
+  }
 }
 
-Ensure-AzureCli
-Ensure-AutomationExtension
-Ensure-AzAutomationModule
-Wait-ForServicePrincipal -PrincipalId $principalId
+function Assert-DeviceCleanupRunbookContent {
+  param($Path, [string] $Expected)
 
-$graphSp = Get-ServicePrincipalInfo -AppId $graphAppId
-$defenderSp = Get-ServicePrincipalInfo -AppId $defenderAppId
+  $actual = Get-DeviceCleanupRunbookContent $context $Path
+  if (-not [string]::Equals($actual, $Expected.Replace("`r`n", "`n"), [StringComparison]::Ordinal)) {
+    throw "Runbook content changed at '$Path'. $DeviceCleanupMigration"
+  }
+}
+
+function Assert-DeviceCleanupRunbookDraftState {
+  param($Inventory, $Review)
+
+  $runbookId = $Inventory.target.runbookId
+  $runbook = Get-DeviceCleanupArmResource $runbookId '2024-10-23'
+  if ($runbook.properties.state -ne $Inventory.assets.r.properties.state) {
+    throw "The runbook state changed after review. $DeviceCleanupMigration"
+  }
+  if ($Review.draft) { Assert-DeviceCleanupRunbookContent "$runbookId/draft/content" $Review.draft }
+}
+
+function Get-DeviceCleanupAssignments {
+  param($Id)
+
+  $root = "/v1.0/servicePrincipals/$Id/appRoleAssignments"
+  $url = "https://graph.microsoft.com$root"
+  $visited = @{}
+  while ($url) {
+    $uri = [uri] $url
+    if ($uri.GetLeftPart([System.UriPartial]::Authority) -ne 'https://graph.microsoft.com' -or
+        -not [string]::Equals($uri.AbsolutePath, $root, [StringComparison]::OrdinalIgnoreCase) -or $visited.ContainsKey($url)) {
+      throw 'Unexpected Graph assignment pagination.'
+    }
+    $visited[$url] = $true
+    $page = Invoke-GraphJson -Method GET -Url $url
+    if ($page.value -isnot [array]) { throw 'The managed identity assignments could not be verified.' }
+    foreach ($assignment in $page.value) {
+      if (-not (Test-DeviceCleanupString $assignment.principalId $Id OrdinalIgnoreCase) -or
+          -not (Test-DeviceCleanupObjectId $assignment.resourceId) -or -not (Test-DeviceCleanupObjectId $assignment.appRoleId)) {
+        throw 'An existing assignment does not identify the exact managed identity and application role.'
+      }
+      $assignment
+    }
+    $url = $page.'@odata.nextLink'
+  }
+}
+
+function Get-DeviceCleanupPostReview {
+  $inventory = Get-DeviceCleanupInventory $context $values
+  $target = $inventory.target
+  $deploymentName = $env:DEVICE_CLEANUP_DEPLOYMENT_NAME
+  $approval = $env:DEVICE_CLEANUP_APPROVED_PLAN
+  if ($approval -cnotmatch '\A[0-9a-f]{64}(?::[^:\r\n]+){9}:(-|[gavwtrsl]+)\z') { throw 'The reviewed provisioning reference is missing or malformed.' }
+  $parts = $approval.Split(':')
+  $mask = $parts[10]
+  $expectedAssets = 'gav' + $(if ($target.workflow) { 'w' }) + 'trs' + $(if ($mask.Contains('l')) { 'l' })
+  if (-not [string]::Equals($inventory.mask, $expectedAssets, [StringComparison]::Ordinal)) { throw "ARM did not leave the expected exact resources and link. $DeviceCleanupMigration" }
+  $outputs = Get-DeviceCleanupArmRecord $context $target $deploymentName
+  Assert-DeviceCleanupArmOutputs $outputs $context $target $intent $approval $deploymentName
+  $principalId = $inventory.assets.a.identity.principalId
+  if (-not (Test-DeviceCleanupGuidMatch $outputs.AUTOMATION_ACCOUNT_PRINCIPAL_ID.value $principalId)) { throw 'ARM output and live Automation managed identity differ.' }
+
+  $before = [ordered]@{}
+  foreach ($key in $inventory.assets.Keys) {
+    $asset = $inventory.assets[$key]
+    if ($mask.Contains($key)) { $before[$key] = $asset }
+    elseif ($key -in @('g', 'a', 'v', 'w') -and
+        (-not (Test-DeviceCleanupString $asset.tags.'device-cleanup-inert-install' '1') -or
+         -not (Test-DeviceCleanupString $asset.tags.'device-cleanup-deployment' $deploymentName))) {
+      throw "Cannot bind newly created resource '$($asset.id)' to the exact successful deployment."
+    }
+  }
+  if (-not $mask.Contains('r') -and $inventory.assets.r.properties.state -ne 'New') {
+    throw "The new runbook was changed outside the reviewed deployment. $DeviceCleanupMigration"
+  }
+  $cadence = Get-DeviceCleanupCadence $inventory.assets.s
+  if (-not $mask.Contains('s') -and (
+      -not $cadence.enabled -or $cadence.interval -ne $values.cleanupScheduleInterval -or
+      -not (Test-DeviceCleanupString $cadence.frequency $values.cleanupScheduleFrequency OrdinalIgnoreCase) -or
+      -not (Test-DeviceCleanupString $cadence.timeZone $values.cleanupScheduleTimeZone OrdinalIgnoreCase) -or
+      [datetimeoffset] $cadence.startTime -ne [datetimeoffset] $outputs.CLEANUP_SCHEDULE_START_TIME.value -or $cadence.advancedSchedule)) {
+    throw "The new schedule differs from the live ARM configuration. $DeviceCleanupMigration"
+  }
+  $review = Get-DeviceCleanupReview $context $intent @{ target = $target; assets = $before; mask = $mask; link = $inventory.link }
+  if (-not [string]::Equals($review.plan.reviewReference, $approval, [StringComparison]::Ordinal)) { throw "The reviewed target, published version or effective intent changed. Repeat the preview. $DeviceCleanupMigration" }
+  return @{ inventory = $inventory; review = $review; principalId = $principalId; cadence = $cadence }
+}
+
+$context = Get-DeviceCleanupContext
+$parameterFiles = Read-DeviceCleanupParameters
+$intent = Resolve-DeviceCleanupParameters $parameterFiles.definitions $parameterFiles.configured ([Environment]::GetEnvironmentVariables())
+$values = $intent.values
+$state = Get-DeviceCleanupPostReview
+$inventory = $state.inventory
+$review = $state.review
+$target = $inventory.target
+$principalId = $state.principalId
+
+$principal = $null
+for ($attempt = 0; $attempt -lt 12; $attempt++) {
+  try {
+    $principal = Invoke-GraphJson -Method GET -Url "https://graph.microsoft.com/v1.0/servicePrincipals/${principalId}?`$select=id,servicePrincipalType"
+    break
+  }
+  catch {
+    if (-not $_.Exception.Response -or [int] $_.Exception.Response.StatusCode -ne 404 -or $attempt -eq 11) {
+      throw 'Entra could not read the exact managed identity. Check identity propagation, tenant and authorization before retrying.'
+    }
+    Start-Sleep -Seconds 5
+  }
+}
+if (-not (Test-DeviceCleanupString $principal.id $principalId OrdinalIgnoreCase) -or
+    -not (Test-DeviceCleanupString $principal.servicePrincipalType 'ManagedIdentity' OrdinalIgnoreCase)) {
+  throw 'Entra did not return the exact system-assigned managed identity.'
+}
+$graphSp = Get-ServicePrincipalInfo -AppId '00000003-0000-0000-c000-000000000000'
+$defenderSp = if ($review.plan.defenderPermissions.Count) {
+  Get-ServicePrincipalInfo -AppId 'fc780465-2017-40d4-a0c5-307022471b92'
+}
 $existingAssignments = [System.Collections.ArrayList]::new()
-foreach ($assignment in @((Invoke-GraphJson -Method 'GET' -Url "https://graph.microsoft.com/v1.0/servicePrincipals/$principalId/appRoleAssignments").value)) {
-  [void] $existingAssignments.Add($assignment)
+foreach ($assignment in @(Get-DeviceCleanupAssignments $principalId)) { [void] $existingAssignments.Add($assignment) }
+# Run the same review again after the slow reads and immediately before the first mutation.
+$verifiedContext = Get-DeviceCleanupContext
+if (-not [string]::Equals(
+    ($verifiedContext | ConvertTo-Json -Compress), ($context | ConvertTo-Json -Compress), [StringComparison]::Ordinal)) {
+  throw 'Azure CLI context changed after review.'
+}
+$verified = Get-DeviceCleanupPostReview
+if (-not (Test-DeviceCleanupString $verified.principalId $principalId OrdinalIgnoreCase)) { throw 'The Automation managed identity changed before provisioning.' }
+$inventory = $verified.inventory
+$review = $verified.review
+$cadence = $verified.cadence
+if (-not $inventory.link -and (-not $cadence.enabled -or -not $inventory.assets.s.properties.nextRun -or
+    [datetimeoffset] $inventory.assets.s.properties.nextRun -le [datetimeoffset]::UtcNow.AddMinutes(1))) {
+  throw "The inert schedule is disabled or its next run is too close for verified attachment. $DeviceCleanupMigration"
 }
 
-$defenderCheckInAttributeNumber = [int](Get-RequiredEnvironmentValue -Name 'DEFENDER_CHECKIN_ATTRIBUTE_NUMBER')
-$defenderApiEnabled = $defenderCheckInAttributeNumber -gt 0
-$advancedHuntingEnabled = ConvertTo-BooleanValue -Name 'ADVANCED_HUNTING_ENABLED' -Value (Get-RequiredEnvironmentValue -Name 'ADVANCED_HUNTING_ENABLED')
-$intuneCheckInAttributeNumber = [int](Get-RequiredEnvironmentValue -Name 'INTUNE_CHECKIN_ATTRIBUTE_NUMBER')
-$primaryArchiveUserCollectionEnabled = ConvertTo-BooleanValue -Name 'PRIMARY_ARCHIVE_USER_COLLECTION_ENABLED' -Value (Get-OptionalEnvironmentValue -Name 'PRIMARY_ARCHIVE_USER_COLLECTION_ENABLED' -Default 'false')
-$graphPermissionNames = @(Sync-GraphAppRoleAssignments -PrincipalId $principalId -GraphServicePrincipal $graphSp -ExistingAssignments $existingAssignments -IntuneCheckInAttributeNumber $intuneCheckInAttributeNumber -PrimaryArchiveUserCollectionEnabled $primaryArchiveUserCollectionEnabled -AdvancedHuntingEnabled $advancedHuntingEnabled)
-
-if ($defenderApiEnabled) {
-  Ensure-AppRoleAssignments -PrincipalId $principalId -ResourceServicePrincipal $defenderSp -PermissionNames @(
-    'Machine.Read.All'
-  ) -ExistingAssignments $existingAssignments
-}
+$jobParameters = $review.job
+$content = if ($inventory.link) { $review.published }
+elseif ($review.draft) { $review.draft }
 else {
-  Remove-AppRoleAssignments -PrincipalId $principalId -ResourceServicePrincipal $defenderSp -PermissionNames @(
-    'Machine.Read.All'
-  ) -ExistingAssignments $existingAssignments
+  $callbackUrl = if ($target.workflow) { Get-DeviceCleanupNotificationCallback $context $target }
+  New-DeviceCleanupInertRunbookContent $context $target $values $jobParameters $callbackUrl
+}
+if (-not $inventory.link) { Assert-DeviceCleanupRunbookDraftState $inventory $review }
+
+$lockPresent = Get-DeviceCleanupLocks $context $target $true
+if ($values.enableDeleteLock -and -not $lockPresent) {
+  Ensure-DeleteLock -SubscriptionId $context.subscriptionId -ResourceGroupName $target.resourceGroup
+  if (-not (Get-DeviceCleanupLocks $context $target $true)) { throw 'Could not verify the exact delete lock.' }
+  $lockPresent = $true
+}
+$groupIds = @{}
+foreach ($key in $review.groups.Keys) { $groupIds[$key] = New-DeviceCleanupGroup $review.groups[$key] }
+
+if (-not $inventory.link -and -not $jobParameters.ExcludedDeviceGroupId) {
+  $jobParameters.ExcludedDeviceGroupId = $groupIds.exclusion
+  $content = New-DeviceCleanupInertRunbookContent $context $target $values $jobParameters $callbackUrl
+}
+if (-not $inventory.link) { Assert-DeviceCleanupRunbookDraftState $inventory $review }
+
+Ensure-DeviceCleanupVaultRole $context.subscriptionId $target.vaultId $principalId ServicePrincipal 'Key Vault Secrets Officer'
+Ensure-DeviceCleanupVaultRole $context.subscriptionId $target.vaultId $groupIds.recovery Group 'Key Vault Secrets User'
+Ensure-AppRoleAssignments -PrincipalId $principalId -ResourceServicePrincipal $graphSp -PermissionNames $review.plan.graphPermissions -ExistingAssignments $existingAssignments
+if ($defenderSp) {
+  Ensure-AppRoleAssignments -PrincipalId $principalId -ResourceServicePrincipal $defenderSp -PermissionNames $review.plan.defenderPermissions -ExistingAssignments $existingAssignments
 }
 
-$subscriptionId = Get-RequiredEnvironmentValue -Name 'AZURE_SUBSCRIPTION_ID'
-$tenantId = Get-RequiredEnvironmentValue -Name 'AZURE_TENANT_ID'
-$null = az account set --subscription $subscriptionId --only-show-errors
-Assert-NativeCommandSucceeded -Description "Selecting Azure subscription '$subscriptionId'"
-$environmentName = Get-RequiredEnvironmentValue -Name 'AZURE_ENV_NAME'
-$resourceGroupName = Get-RequiredEnvironmentValue -Name 'AZURE_RESOURCE_GROUP'
-$automationAccountName = Get-RequiredEnvironmentValue -Name 'AUTOMATION_ACCOUNT_NAME'
-$runbookName = Get-RequiredEnvironmentValue -Name 'AUTOMATION_RUNBOOK_NAME'
-$scheduleName = Get-RequiredEnvironmentValue -Name 'AUTOMATION_SCHEDULE_NAME'
-$keyVaultName = Get-RequiredEnvironmentValue -Name 'DEVICE_ARCHIVE_KEY_VAULT_NAME'
-$secretNamePrefix = Get-RequiredEnvironmentValue -Name 'DEVICE_SECRET_PREFIX'
-$deviceDisableAfterDays = Get-RequiredEnvironmentValue -Name 'DEVICE_DISABLE_AFTER_DAYS'
-$deviceDeleteAfterDays = Get-RequiredEnvironmentValue -Name 'DEVICE_DELETE_AFTER_DAYS'
-$deviceMaxDisableCount = Get-RequiredEnvironmentValue -Name 'DEVICE_MAX_DISABLE_COUNT'
-$deviceMaxDeleteCount = Get-RequiredEnvironmentValue -Name 'DEVICE_MAX_DELETE_COUNT'
-$deviceDisableEnabled = Get-RequiredEnvironmentValue -Name 'DEVICE_DISABLE_ENABLED'
-$deviceDeleteEnabled = Get-RequiredEnvironmentValue -Name 'DEVICE_DELETE_ENABLED'
-$exclusionDeviceGroupName = Get-OptionalEnvironmentValue -Name 'EXCLUSION_DEVICE_GROUP_NAME'
-$exclusionDeviceGroupObjectId = Get-OptionalEnvironmentValue -Name 'EXCLUSION_DEVICE_GROUP_OBJECT_ID'
-$recoveryGroupName = Get-OptionalEnvironmentValue -Name 'RECOVERY_GROUP_NAME' -Default 'device-cleanup-recovery'
-$recoveryGroupObjectId = Get-OptionalEnvironmentValue -Name 'RECOVERY_GROUP_OBJECT_ID'
-$intuneCheckInAttributeNumber = Get-RequiredEnvironmentValue -Name 'INTUNE_CHECKIN_ATTRIBUTE_NUMBER'
-$primaryArchiveUserCollectionEnabled = Get-OptionalEnvironmentValue -Name 'PRIMARY_ARCHIVE_USER_COLLECTION_ENABLED' -Default 'false'
-$defenderCheckInAttributeNumber = Get-RequiredEnvironmentValue -Name 'DEFENDER_CHECKIN_ATTRIBUTE_NUMBER'
-$intuneDynamicGroupEnabled = Get-RequiredEnvironmentValue -Name 'INTUNE_DYNAMIC_GROUP_ENABLED'
-$intuneDynamicGroupName = Get-OptionalEnvironmentValue -Name 'INTUNE_DYNAMIC_GROUP_NAME'
-$intuneDynamicGroupRule = Get-OptionalEnvironmentValue -Name 'INTUNE_DYNAMIC_GROUP_RULE'
-$defenderDynamicGroupEnabled = Get-RequiredEnvironmentValue -Name 'DEFENDER_DYNAMIC_GROUP_ENABLED'
-$defenderDynamicGroupName = Get-OptionalEnvironmentValue -Name 'DEFENDER_DYNAMIC_GROUP_NAME'
-$defenderDynamicGroupRule = Get-OptionalEnvironmentValue -Name 'DEFENDER_DYNAMIC_GROUP_RULE'
-$advancedHuntingLookbackDays = Get-RequiredEnvironmentValue -Name 'ADVANCED_HUNTING_LOOKBACK_DAYS'
-$logicAppNotificationsEnabled = Get-RequiredEnvironmentValue -Name 'LOGIC_APP_NOTIFICATIONS_ENABLED'
-$logicAppNotificationWorkflowName = Get-OptionalEnvironmentValue -Name 'LOGIC_APP_NOTIFICATION_WORKFLOW_NAME'
-$logicAppNotifyOnSuccess = Get-RequiredEnvironmentValue -Name 'LOGIC_APP_NOTIFY_ON_SUCCESS'
-$logicAppNotifyOnFailure = Get-RequiredEnvironmentValue -Name 'LOGIC_APP_NOTIFY_ON_FAILURE'
-$logicAppNotifyOnNoAction = Get-RequiredEnvironmentValue -Name 'LOGIC_APP_NOTIFY_ON_NO_ACTION'
-$enableDeleteLock = Get-RequiredEnvironmentValue -Name 'ENABLE_DELETE_LOCK'
-$logicAppNotificationCallbackUrl = ''
-$deleteLockIsEnabled = ConvertTo-BooleanValue -Name 'ENABLE_DELETE_LOCK' -Value $enableDeleteLock
-$logicAppNotificationsAreEnabled = ConvertTo-BooleanValue -Name 'LOGIC_APP_NOTIFICATIONS_ENABLED' -Value $logicAppNotificationsEnabled
-if ($logicAppNotificationsAreEnabled) {
-  if ([string]::IsNullOrWhiteSpace($logicAppNotificationWorkflowName)) {
-    throw "Logic App notifications are enabled, but LOGIC_APP_NOTIFICATION_WORKFLOW_NAME is empty."
+Assert-DeviceCleanupLinkAndCadence $inventory $cadence
+if ($review.published) {
+  Assert-DeviceCleanupRunbookContent "$($target.runbookId)/content" $review.published
+}
+
+if (-not [string]::Equals($content, $review.published, [StringComparison]::Ordinal) -or $review.draft) {
+  Assert-DeviceCleanupRunbookDraftState $inventory $review
+  if (-not [string]::Equals($content, $review.draft, [StringComparison]::Ordinal)) {
+    Invoke-DeviceCleanupAutomationWrite -Path "$($target.runbookId)/draft/content" -Method PUT -Body $content -ContentType 'text/plain; charset=utf-8'
   }
-
-  $logicAppNotificationCallbackUrl = Get-LogicAppCallbackUrl `
-    -SubscriptionId $subscriptionId `
-    -ResourceGroupName $resourceGroupName `
-    -WorkflowName $logicAppNotificationWorkflowName
+  Assert-DeviceCleanupLinkAndCadence $inventory $cadence
+  if ($review.published) { Assert-DeviceCleanupRunbookContent "$($target.runbookId)/content" $review.published }
+  Assert-DeviceCleanupRunbookContent "$($target.runbookId)/draft/content" $content
+  Invoke-DeviceCleanupAutomationWrite -Path "$($target.runbookId)/publish" -Method POST
 }
+$runbook = Get-DeviceCleanupArmResource $target.runbookId '2024-10-23'
+if ($runbook.properties.state -ne 'Published') { throw "Could not verify runbook publication. $DeviceCleanupMigration" }
+Assert-DeviceCleanupRunbookContent "$($target.runbookId)/content" $content
+if ((Get-DeviceCleanupLocks $context $target $true) -ne $lockPresent) { throw "The delete lock changed during provisioning. $DeviceCleanupMigration" }
+Assert-DeviceCleanupLinkAndCadence $inventory $cadence
 
-$resolvedExclusionGroup = Resolve-ExclusionGroup `
-  -EnvironmentName $environmentName `
-  -ConfiguredGroupId $exclusionDeviceGroupObjectId `
-  -ConfiguredGroupName $exclusionDeviceGroupName
-$resolvedExclusionGroupId = $resolvedExclusionGroup.id
-$resolvedExclusionGroupName = $resolvedExclusionGroup.displayName
-$resolvedRecoveryGroup = Resolve-RecoveryGroup `
-  -EnvironmentName $environmentName `
-  -ConfiguredGroupId $recoveryGroupObjectId `
-  -ConfiguredGroupName $recoveryGroupName
-azd env set RECOVERY_GROUP_OBJECT_ID $resolvedRecoveryGroup.id | Out-Null
-Assert-NativeCommandSucceeded -Description 'Persisting the resolved recovery group object ID'
-Ensure-KeyVaultSecretsUserAssignment `
-  -SubscriptionId $subscriptionId `
-  -VaultName $keyVaultName `
-  -GroupObjectId $resolvedRecoveryGroup.id
-$runbookTemplatePath = Get-RunbookContentPath
-$renderedRunbookPath = Get-RenderedRunbookPath -RunbookTemplatePath $runbookTemplatePath -Replacements @{
-  '__DEVICE_ARCHIVE_KEY_VAULT_NAME__' = $keyVaultName
-  '__DEVICE_SECRET_PREFIX__' = $secretNamePrefix
-  '__DEVICE_DISABLE_AFTER_DAYS__' = $deviceDisableAfterDays
-  '__DEVICE_DELETE_AFTER_DAYS__' = $deviceDeleteAfterDays
-  '__DEVICE_MAX_DISABLE_COUNT__' = $deviceMaxDisableCount
-  '__DEVICE_MAX_DELETE_COUNT__' = $deviceMaxDeleteCount
-  '__DEVICE_DISABLE_ENABLED__' = $deviceDisableEnabled
-  '__DEVICE_DELETE_ENABLED__' = $deviceDeleteEnabled
-  '__EXCLUSION_DEVICE_GROUP_ID__' = $resolvedExclusionGroupId
-  '__INTUNE_CHECKIN_ATTRIBUTE_NUMBER__' = $intuneCheckInAttributeNumber
-  '__PRIMARY_ARCHIVE_USER_COLLECTION_ENABLED__' = $primaryArchiveUserCollectionEnabled
-  '__DEFENDER_CHECKIN_ATTRIBUTE_NUMBER__' = $defenderCheckInAttributeNumber
-  '__ADVANCED_HUNTING_ENABLED__' = $advancedHuntingEnabled
-  '__ADVANCED_HUNTING_LOOKBACK_DAYS__' = $advancedHuntingLookbackDays
-  '__LOGIC_APP_NOTIFICATIONS_ENABLED__' = $logicAppNotificationsEnabled
-  '__LOGIC_APP_NOTIFICATION_CALLBACK_URL__' = $logicAppNotificationCallbackUrl
-  '__LOGIC_APP_NOTIFY_ON_SUCCESS__' = $logicAppNotifyOnSuccess
-  '__LOGIC_APP_NOTIFY_ON_FAILURE__' = $logicAppNotifyOnFailure
-  '__LOGIC_APP_NOTIFY_ON_NO_ACTION__' = $logicAppNotifyOnNoAction
-  '__AZURE_ENV_NAME__' = $environmentName
-  '__AZURE_SUBSCRIPTION_ID__' = $subscriptionId
-  '__AZURE_RESOURCE_GROUP__' = $resourceGroupName
-  '__AUTOMATION_ACCOUNT_NAME__' = $automationAccountName
-  '__AUTOMATION_RUNBOOK_NAME__' = $runbookName
-}
-
-try {
-  Connect-AzPowerShellFromCli -SubscriptionId $subscriptionId -TenantId $tenantId
-
-  az automation runbook replace-content `
-    --automation-account-name $automationAccountName `
-    --resource-group $resourceGroupName `
-    --subscription $subscriptionId `
-    --name $runbookName `
-    --content "@$renderedRunbookPath" `
-    --only-show-errors | Out-Null
-  Assert-NativeCommandSucceeded -Description "Replacing content for Automation runbook '$runbookName'"
-
-  az automation runbook publish `
-    --automation-account-name $automationAccountName `
-    --resource-group $resourceGroupName `
-    --subscription $subscriptionId `
-    --name $runbookName `
-    --only-show-errors | Out-Null
-  Assert-NativeCommandSucceeded -Description "Publishing Automation runbook '$runbookName'"
-
-  $existingScheduledRunbook = Get-AzAutomationScheduledRunbook `
-    -ResourceGroupName $resourceGroupName `
-    -AutomationAccountName $automationAccountName `
-    -RunbookName $runbookName `
-    -ScheduleName $scheduleName `
-    -ErrorAction SilentlyContinue
-
-  if ($null -eq $existingScheduledRunbook) {
-    Register-AzAutomationScheduledRunbook `
-      -ResourceGroupName $resourceGroupName `
-      -AutomationAccountName $automationAccountName `
-      -RunbookName $runbookName `
-      -ScheduleName $scheduleName `
-      -Parameters @{
-        keyvaultName = $keyVaultName
-        SecretNamePrefix = $secretNamePrefix
-        DisableAfterDays = $deviceDisableAfterDays
-        DeleteAfterDays = $deviceDeleteAfterDays
-        MaxDisableCount = $deviceMaxDisableCount
-        MaxDeleteCount = $deviceMaxDeleteCount
-        DisableEnabled = $deviceDisableEnabled
-        DeleteEnabled = $deviceDeleteEnabled
-        IntuneCheckInAttributeNumber = $intuneCheckInAttributeNumber
-        PrimaryArchiveUserCollectionEnabled = $primaryArchiveUserCollectionEnabled
-        DefenderCheckInAttributeNumber = $defenderCheckInAttributeNumber
-        AdvancedHuntingEnabled = $advancedHuntingEnabled
-        AdvancedHuntingLookbackDays = $advancedHuntingLookbackDays
-      } | Out-Null
-  }
-
-  if (ConvertTo-BooleanValue -Name 'INTUNE_DYNAMIC_GROUP_ENABLED' -Value $intuneDynamicGroupEnabled) {
-    $resolvedIntuneGroupName = $intuneDynamicGroupName
-    if ([string]::IsNullOrWhiteSpace($resolvedIntuneGroupName)) {
-      $resolvedIntuneGroupName = Get-DefaultDynamicGroupName -EnvironmentName $environmentName -SourceLabel 'Intune'
+if (-not $inventory.link) {
+  $linkId = $review.plan.scheduleLinkId
+  $body = @{
+    properties = @{
+      runbook = @{ name = $target.runbook }
+      schedule = @{ name = $target.schedule }
+      parameters = $jobParameters
     }
-
-    $resolvedIntuneGroupRule = $intuneDynamicGroupRule
-    if ([string]::IsNullOrWhiteSpace($resolvedIntuneGroupRule)) {
-      $resolvedIntuneGroupRule = Get-DefaultDynamicGroupRule -AttributeNumber ([int] $intuneCheckInAttributeNumber) -SourceLabel 'Intune'
-    }
-
-    Ensure-DynamicDeviceGroup `
-      -DisplayName $resolvedIntuneGroupName `
-      -MembershipRule $resolvedIntuneGroupRule `
-      -Description "Managed by azd-device-cleanup environment '$environmentName'. Default purpose: devices whose Intune-derived extension attribute is stale. Membership rule: $resolvedIntuneGroupRule"
-  }
-
-  if (ConvertTo-BooleanValue -Name 'DEFENDER_DYNAMIC_GROUP_ENABLED' -Value $defenderDynamicGroupEnabled) {
-    $resolvedDefenderGroupName = $defenderDynamicGroupName
-    if ([string]::IsNullOrWhiteSpace($resolvedDefenderGroupName)) {
-      $resolvedDefenderGroupName = Get-DefaultDynamicGroupName -EnvironmentName $environmentName -SourceLabel 'Defender'
-    }
-
-    $resolvedDefenderGroupRule = $defenderDynamicGroupRule
-    if ([string]::IsNullOrWhiteSpace($resolvedDefenderGroupRule)) {
-      $resolvedDefenderGroupRule = Get-DefaultDynamicGroupRule -AttributeNumber ([int] $defenderCheckInAttributeNumber) -SourceLabel 'Defender'
-    }
-
-    Ensure-DynamicDeviceGroup `
-      -DisplayName $resolvedDefenderGroupName `
-      -MembershipRule $resolvedDefenderGroupRule `
-      -Description "Managed by azd-device-cleanup environment '$environmentName'. Default purpose: devices whose Defender-derived extension attribute is stale. Membership rule: $resolvedDefenderGroupRule"
-  }
-
-  if ($deleteLockIsEnabled) {
-    Ensure-DeleteLock -SubscriptionId $subscriptionId -ResourceGroupName $resourceGroupName
+  } | ConvertTo-Json -Depth 5 -Compress
+  try { Invoke-DeviceCleanupAutomationWrite -Path $linkId -Method PUT -Body $body }
+  catch { Write-Warning "Automation did not confirm creation. Checking the deterministic schedule link '$linkId'." }
+  $exact = $null
+  try { $exact = Get-DeviceCleanupArmResource $linkId '2024-10-23' }
+  catch { Write-Warning "Could not read the expected schedule link '$linkId'. Checking for competing associations." }
+  $verifiedLink = Get-DeviceCleanupScheduleLink $target.automationAccountId $target.runbook $target.schedule
+  Assert-DeviceCleanupCreatedLink $verifiedLink $linkId $jobParameters
+  if ($exact -and -not [string]::Equals(
+      (Get-DeviceCleanupLinkSnapshot (ConvertTo-DeviceCleanupScheduleLink $exact) | ConvertTo-Json -Depth 12 -Compress),
+      (Get-DeviceCleanupLinkSnapshot $verifiedLink | ConvertTo-Json -Depth 12 -Compress), [StringComparison]::Ordinal)) {
+    throw "The deterministic schedule link changed during readback. $DeviceCleanupMigration"
   }
 }
-finally {
-  Remove-Item -LiteralPath $renderedRunbookPath -ErrorAction SilentlyContinue
-}
+else { $verifiedLink = $inventory.link }
 
-Write-Host "Runbook '$runbookName' published and linked to schedule '$scheduleName'. ExclusionGroup='$resolvedExclusionGroupName' ($resolvedExclusionGroupId); RecoveryGroup='$($resolvedRecoveryGroup.displayName)' ($($resolvedRecoveryGroup.id))."
+azd env set RECOVERY_GROUP_OBJECT_ID $groupIds.recovery --environment $target.environment | Out-Null
+Assert-NativeCommandSucceeded -Description 'Saving the exact verified recovery group ID'
+Write-Output "Verified schedule link '$($verifiedLink.id)' and recovery group '$($groupIds.recovery)'."

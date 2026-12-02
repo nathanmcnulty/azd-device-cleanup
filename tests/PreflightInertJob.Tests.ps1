@@ -25,10 +25,11 @@ Describe 'Preflight Automation job does not mutate devices' {
     }
 
     It 'passes explicit zero attribute slots and false lifecycle flags to the published runbook' {
-        $job = Start-PreflightAutomationJob -ResourceGroupName 'rg-offline' -AutomationAccountName 'aa-offline' -RunbookName 'cleanup' -AdvancedHuntingEnabled $true -LogicAppNotificationsEnabled $true
+        $job = Start-PreflightAutomationJob -ResourceGroupName 'rg-offline' -AutomationAccountName 'aa-offline' -RunbookName 'cleanup' -AdvancedHuntingEnabled $true -LogicAppNotificationsEnabled $true -ExcludedDeviceGroupId 'ec566a08-466a-4288-922b-fd6a4bffc486'
         $job.JobId | Should -Be 'offline-job'
         Should -Invoke Start-AzAutomationRunbook -Times 1 -Exactly -ParameterFilter { $ResourceGroupName -eq 'rg-offline' -and $AutomationAccountName -eq 'aa-offline' -and $Name -eq 'cleanup' }
         $parameters = $script:submittedParameters
+        $parameters.ExcludedDeviceGroupId | Should -Be 'ec566a08-466a-4288-922b-fd6a4bffc486'
         $parameters.DisableEnabled | Should -Be 'false'
         $parameters.DeleteEnabled | Should -Be 'false'
         $parameters.IntuneCheckInAttributeNumber | Should -Be '0'
@@ -119,12 +120,18 @@ Describe 'Offline inert pilot parameter check' {
         @{ name = 'intuneCheckInExtensionAttributeNumber'; value = 14 },
         @{ name = 'defenderCheckInExtensionAttributeNumber'; value = 15 },
         @{ name = 'intuneCheckInExtensionAttributeNumber'; value = '0' },
-        @{ name = 'defenderDynamicGroupEnabled'; value = $true },
+        @{ name = 'defenderDynamicGroupRule'; value = 'custom' },
         @{ name = 'disableEnabled'; value = @($false) },
         @{ name = 'intuneCheckInExtensionAttributeNumber'; value = @(0) }
     ) {
         $template.parameters[$name].value = $value
         $template | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $parametersPath
-        { & $check -CheckInertPilotParameters } | Should -Throw "*Inert pilot requires '$name'*"
+        $expectedName = $name
+        if ($name -eq 'defenderDynamicGroupRule') {
+            $template.parameters.defenderDynamicGroupEnabled.value = $true
+            $template | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $parametersPath
+            $expectedName = 'defenderDynamicGroupEnabled'
+        }
+        { & $check -CheckInertPilotParameters } | Should -Throw "*Inert pilot requires *'$expectedName'*"
     }
 }

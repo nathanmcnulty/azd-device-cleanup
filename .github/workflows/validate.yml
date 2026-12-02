@@ -49,7 +49,14 @@ jobs:
           Get-ChildItem -Path . -Recurse -File -Filter *.json | ForEach-Object {
             Get-Content $_.FullName -Raw | ConvertFrom-Json -Depth 100 | Out-Null
           }
-      - name: Install Bicep
-        run: az bicep install
-      - name: Build Bicep
-        run: az bicep build --file ./infra/main.bicep --stdout | Out-Null
+      - name: Verify pinned Bicep compile parity
+        run: |
+          az bicep install --version v0.46.1
+          if ($LASTEXITCODE) { throw 'Bicep installation failed.' }
+          $env:AZURE_BICEP_USE_BINARY_FROM_PATH = 'false'
+          az bicep version
+          $compiled = Join-Path $env:RUNNER_TEMP 'device-cleanup-main.json'
+          az bicep build --file ./infra/main.bicep --outfile $compiled
+          if ($LASTEXITCODE -or (Get-FileHash $compiled).Hash -ne (Get-FileHash ./infra/main.json).Hash) {
+            throw 'Regenerate infra/main.json with Bicep v0.46.1.'
+          }
