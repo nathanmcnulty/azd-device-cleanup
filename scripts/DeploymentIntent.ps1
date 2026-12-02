@@ -578,6 +578,62 @@ function ConvertTo-DeviceCleanupArgument {
   return [string] $Value
 }
 
+function Get-DeviceCleanupNotificationCallback {
+  param($Context, $Target)
+
+  try {
+    $url = "https://management.azure.com$($Target.workflowId)/triggers/manual/listCallbackUrl?api-version=2019-05-01"
+    $response = az rest --method post --url $url --subscription $Context.subscriptionId --query '{value:value}' --output json --only-show-errors 2>$null
+    if ($LASTEXITCODE -ne 0) { throw 'Callback lookup failed.' }
+    $value = ($response | ConvertFrom-Json -AsHashtable).value
+    $uri = $null
+    if ($value -isnot [string] -or $value -match '\s' -or
+        -not [uri]::TryCreate($value, [UriKind]::Absolute, [ref] $uri) -or $uri.Scheme -ne 'https') {
+      throw 'Invalid callback response.'
+    }
+    return $value
+  }
+  catch {
+    # Request errors or malformed responses can contain the signed URL.
+    throw "The notification destination could not be verified. $DeviceCleanupMigration"
+  }
+}
+
+function New-DeviceCleanupInertRunbookContent {
+  param($Context, $Target, $Values, $Job, [string] $Callback)
+
+  $defaults = @{
+    NotificationsEnabled = ConvertTo-DeviceCleanupArgument $Values.logicAppNotificationsEnabled
+    NotificationCallbackUrl = $Callback
+    NotifyOnSuccess = ConvertTo-DeviceCleanupArgument $Values.logicAppNotifyOnSuccess
+    NotifyOnFailure = ConvertTo-DeviceCleanupArgument $Values.logicAppNotifyOnFailure
+    NotifyOnNoAction = ConvertTo-DeviceCleanupArgument $Values.logicAppNotifyOnNoAction
+    EnvironmentName = $Target.environment
+    SubscriptionId = $Context.subscriptionId
+    ResourceGroupName = $Target.resourceGroup
+    AutomationAccountName = $Target.automationAccount
+    AutomationRunbookName = $Target.runbook
+  }
+  foreach ($name in $Job.Keys) { $defaults[$name] = $Job[$name] }
+
+  $template = (Get-Content -LiteralPath (Join-Path $PSScriptRoot '../runbooks/DeviceCleanup.ps1') -Raw).Replace("`r`n", "`n")
+  $ast = [System.Management.Automation.Language.Parser]::ParseInput($template, [ref] $null, [ref] $null)
+  $replacements = @{}
+  foreach ($parameter in $ast.ParamBlock.Parameters) {
+    if ($parameter.DefaultValue.Value -match '^__([A-Z][A-Z_]+)__$') {
+      $name = $parameter.Name.VariablePath.UserPath
+      if (-not $defaults.ContainsKey($name)) { throw "Missing runbook input '$name'." }
+      $replacements[$Matches[1]] = [string] $defaults[$name]
+    }
+  }
+  return [regex]::Replace($template, "'__([A-Z][A-Z_]+)__'", {
+    param($match)
+    $key = $match.Groups[1].Value
+    if (-not $replacements.ContainsKey($key)) { throw "Missing runbook input '$key'." }
+    "'" + $replacements[$key].Replace("'", "''") + "'"
+  })
+}
+
 function Get-DeviceCleanupRunbookContent {
   param($Context, $Path, [switch] $AllowMissing)
 
@@ -761,8 +817,13 @@ function Get-DeviceCleanupReview {
   if ($link) {
     $pins = $link.properties.parameters
     $resolved = Resolve-DeviceCleanupScheduledArguments $pins $defaults $Context $target
-    if ($resolved.NotificationsEnabled -eq 'true' -and -not $assets.w) {
-      throw "Retain the existing notification workflow settings to match the published runbook. $DeviceCleanupMigration"
+    if ($resolved.NotificationsEnabled -eq 'true') {
+      if (-not $assets.w -or -not $resolved.NotificationCallbackUrl) {
+        throw "The effective notification destination could not be verified. $DeviceCleanupMigration"
+      }
+      if ($resolved.NotificationCallbackUrl -cne (Get-DeviceCleanupNotificationCallback $Context $target)) {
+        throw "The effective notification destination differs from the verified workflow. $DeviceCleanupMigration"
+      }
     }
     foreach ($name in $DeviceCleanupWritePins) {
       $requested = $values[$DeviceCleanupJobInputs[$name]]
@@ -774,7 +835,18 @@ function Get-DeviceCleanupReview {
   else { $resolved = $job }
 
   $groups = Get-DeviceCleanupGroups $values -Existing:([bool] $assets.g) -Effective $(if ($link) { $resolved })
-  if (-not $link) { $job.ExcludedDeviceGroupId = $groups.exclusion.id }
+  if (-not $link) {
+    $job.ExcludedDeviceGroupId = $groups.exclusion.id
+    if ($draft) {
+      if (-not $job.ExcludedDeviceGroupId -or ($target.workflow -and -not $assets.w)) {
+        throw "The Automation draft cannot be tied to the interrupted inert installation. $DeviceCleanupMigration"
+      }
+      $callback = if ($target.workflow) { Get-DeviceCleanupNotificationCallback $Context $target }
+      if ($draft -cne (New-DeviceCleanupInertRunbookContent $Context $target $values $job $callback)) {
+        throw "An independent Automation draft already exists. Resolve it before inert repair. $DeviceCleanupMigration"
+      }
+    }
+  }
   foreach ($name in @('KeyVaultName') + @($DeviceCleanupJobInputs.Keys) + @('ExcludedDeviceGroupId')) {
     $effective[$name] = $resolved[$name]
     if ($defaults) { $publishedDefaults[$name] = $defaults[$name] }
@@ -806,12 +878,15 @@ function Get-DeviceCleanupReview {
     effective = $effective; effectiveSources = $effectiveSources; publishedDefaults = $publishedDefaults; groups = $groupTargets
     vaultRetentionInDays = if ($assets.v) { $assets.v.properties.softDeleteRetentionInDays } else { $values.retentionInDays }
     notificationEffects = [ordered]@{
-      workflow = $target.workflow
+      workflow = if (-not $link -or $resolved.NotificationsEnabled -eq 'true') { $target.workflow }
+      destination = if ($link -and $resolved.NotificationsEnabled -eq 'true') { 'verified' }
+        elseif (-not $link -and $target.workflow) { 'pending-provisioning' }
+        else { 'disabled' }
       enabled = if ($link) { $resolved.NotificationsEnabled -eq 'true' } else { $values.logicAppNotificationsEnabled }
       onSuccess = if ($link) { $resolved.NotifyOnSuccess -eq 'true' } else { $values.logicAppNotifyOnSuccess }
       onFailure = if ($link) { $resolved.NotifyOnFailure -eq 'true' } else { $values.logicAppNotifyOnFailure }
       onNoAction = if ($link) { $resolved.NotifyOnNoAction -eq 'true' } else { $values.logicAppNotifyOnNoAction }
-      downstreamForwarding = if ($assets.w) { $assets.w.forward } else { $false }
+      downstreamForwarding = if ($assets.w -and (-not $link -or $resolved.NotificationsEnabled -eq 'true')) { $assets.w.forward } else { $false }
     }
     graphPermissions = $graphPermissions; defenderPermissions = $defenderPermissions
     vaultGrants = @('Key Vault Secrets Officer on the managed identity', 'Key Vault Secrets User on the recovery group')
@@ -829,7 +904,7 @@ function Get-DeviceCleanupReview {
   $workflowName = if ($target.workflow) { $target.workflow } else { '-' }
   $plan.reviewReference = $digest, $Context.tenantId, $Context.subscriptionId, $Context.principalId, $Target.environment, $Target.location,
     $Target.resourceGroup, $Target.automationAccount, $Target.vault, $workflowName, $Inventory.mask -join ':'
-  return @{ plan = $plan; groups = $groups; job = $job; defaults = $defaults; published = $published; draft = $draft }
+  return @{ plan = $plan; groups = $groups; job = $job; published = $published; draft = $draft }
 }
 
 function Get-DeviceCleanupLinkSnapshot {

@@ -69,8 +69,11 @@ Describe 'Offline preprovision and postprovision hooks' {
           $method = $arguments[2]
           $url = $arguments[4]
           if ($url -like '*listCallbackUrl*') {
-            if ($method -ne 'post') { throw 'Unexpected callback method.' }
-            @{ value = 'offline-callback-placeholder' }
+            if ($method -ne 'post' -or $url -ne "https://management.azure.com$($target.workflowId)/triggers/manual/listCallbackUrl?api-version=2019-05-01") {
+              throw 'Unexpected callback target.'
+            }
+            if ($fixture.callbackDenied) { throw "Synthetic callback lookup failure containing $($fixture.callback)" }
+            @{ value = $fixture.callback }
           }
           elseif ($method -ne 'get') { throw 'Unexpected Azure CLI mutation.' }
           elseif ($url -like 'https://graph.microsoft.com/*') {
@@ -135,6 +138,7 @@ Describe 'Offline preprovision and postprovision hooks' {
     }
 
     function Invoke-OfflinePost {
+      if (Get-Variable -Name outputs -ErrorAction SilentlyContinue) { throw 'Caller scope contains an outputs variable.' }
       $fixture.existing = $true
       & (Join-Path $repo 'scripts/postprovision.ps1')
     }
@@ -143,6 +147,7 @@ Describe 'Offline preprovision and postprovision hooks' {
   BeforeEach {
     $env:DEVICE_CLEANUP_APPROVED_PLAN = $null
     $global:DeviceCleanupOfflineHookFixture = @{
+      callback = 'https://reviewed.example.test/trigger?sig=offline-reviewed-signature'
       writes = [Collections.Generic.List[string]]::new(); lock = $false; linkReads = 0; resources = @{}
       groups = @{}; vaultRoles = @{}; assignments = [Collections.Generic.List[object]]::new(); servicePrincipals = @{}
     }
@@ -162,7 +167,7 @@ Describe 'Offline preprovision and postprovision hooks' {
         appRoles = @($names | ForEach-Object { @{ id = [guid]::NewGuid().ToString(); value = $_; isEnabled = $true; allowedMemberTypes = @('Application') } })
       }
     }
-    $outputs = @{
+    $armRecordOutputs = @{
       AZURE_SUBSCRIPTION_ID = @{ value = $context.subscriptionId }
       AZURE_TENANT_ID = @{ value = $context.tenantId }
       DEVICE_CLEANUP_PROVISIONING_PRINCIPAL_ID = @{ value = $context.principalId }
@@ -175,15 +180,15 @@ Describe 'Offline preprovision and postprovision hooks' {
     foreach ($name in $DeviceCleanupOutputs.Keys) {
       $value = $intent.values[$name]
       if ($value -is [bool]) { $value = ([string] $value).ToLowerInvariant() }
-      $outputs[$DeviceCleanupOutputs[$name]] = @{ value = [string] $value }
+      $armRecordOutputs[$DeviceCleanupOutputs[$name]] = @{ value = [string] $value }
     }
-    $outputs.AZURE_RESOURCE_GROUP.value = $target.resourceGroup
-    $outputs.AUTOMATION_ACCOUNT_NAME.value = $target.automationAccount
-    $outputs.DEVICE_ARCHIVE_KEY_VAULT_NAME.value = $target.vault
-    $outputs.LOGIC_APP_NOTIFICATION_WORKFLOW_NAME.value = $target.workflow
+    $armRecordOutputs.AZURE_RESOURCE_GROUP.value = $target.resourceGroup
+    $armRecordOutputs.AUTOMATION_ACCOUNT_NAME.value = $target.automationAccount
+    $armRecordOutputs.DEVICE_ARCHIVE_KEY_VAULT_NAME.value = $target.vault
+    $armRecordOutputs.LOGIC_APP_NOTIFICATION_WORKFLOW_NAME.value = $target.workflow
     $fixture.arm = @{
       id = "/subscriptions/$($context.subscriptionId)/providers/Microsoft.Resources/deployments/$($env:DEVICE_CLEANUP_DEPLOYMENT_NAME)"
-      state = 'Succeeded'; location = 'eastus'; outputs = $outputs
+      state = 'Succeeded'; location = 'eastus'; outputs = $armRecordOutputs
     }
     $fixture.resources[$target.resourceGroupId] = New-OfflineResource $target.resourceGroupId
     $fixture.resources[$target.resourceGroupId].name = $target.resourceGroup
@@ -202,7 +207,7 @@ Describe 'Offline preprovision and postprovision hooks' {
     $fixture.resources[$target.runtimeId] = New-OfflineResource $target.runtimeId @{ runtime = @{ language = 'PowerShell'; version = '7.6' } }
     $fixture.resources[$target.runbookId] = New-OfflineResource $target.runbookId @{ state = 'New'; runbookType = 'PowerShell'; runtimeEnvironment = $target.runtime }
     $fixture.resources[$target.scheduleId] = New-OfflineResource $target.scheduleId @{
-      startTime = $outputs.CLEANUP_SCHEDULE_START_TIME.value; nextRun = $outputs.CLEANUP_SCHEDULE_START_TIME.value
+      startTime = $armRecordOutputs.CLEANUP_SCHEDULE_START_TIME.value; nextRun = $armRecordOutputs.CLEANUP_SCHEDULE_START_TIME.value
       isEnabled = $true; frequency = 'Day'; interval = 1; timeZone = 'UTC'
     }
 
@@ -214,6 +219,10 @@ Describe 'Offline preprovision and postprovision hooks' {
         $fixture.writes.Add('lock')
         if ($fixture.failLock) { throw 'offline lock write failure' }
         $fixture.lock = $true
+        if ($fixture.draftDuringLock) {
+          $fixture.resources[$fixture.target.runbookId].properties.state = 'Edit'
+          $fixture.draft = $fixture.draftDuringLock
+        }
         return
       }
       if ($Method -eq 'POST' -and $Uri -like '*/v1.0/groups') {
@@ -240,8 +249,10 @@ Describe 'Offline preprovision and postprovision hooks' {
       if ($Method -eq 'PUT' -and $path -eq "$($target.runbookId)/draft/content") {
         $fixture.writes.Add('draft')
         $fixture.draft = $Body
+        $fixture.resources[$target.runbookId].properties.state = 'Edit'
       } elseif ($Method -eq 'POST' -and $path -eq "$($target.runbookId)/publish") {
         $fixture.writes.Add('publish')
+        if ($fixture.failPublish) { throw 'Synthetic publish failure' }
         $fixture.resources[$target.runbookId].properties.state = 'Published'
         $fixture.content = $fixture.draft
       } elseif ($Method -eq 'PUT' -and $path -like '*/jobSchedules/*') {
@@ -251,7 +262,12 @@ Describe 'Offline preprovision and postprovision hooks' {
         $fixture.link = @{ id = $path; properties = $parameters }
         if ($fixture.lostResponse) { throw 'Synthetic transport loss after acceptance' }
       } elseif (($path -eq "$($target.runbookId)/draft/content" -or $path -eq "$($target.runbookId)/content") -and -not $Method) {
-        return @{ StatusCode = 200; Content = $(if ($path -like '*/draft/content') { $fixture.draft } else { $fixture.content }) }
+        $content = if ($path -like '*/draft/content') { $fixture.draft } else { $fixture.content }
+        if (-not $content) {
+          $response = [System.Net.Http.HttpResponseMessage]::new([System.Net.HttpStatusCode]::NotFound)
+          throw [Microsoft.PowerShell.Commands.HttpResponseException]::new('Synthetic missing runbook content', $response)
+        }
+        return @{ StatusCode = 200; Content = $content }
       } else { throw 'Unexpected mocked Automation request.' }
       return @{ StatusCode = 200 }
     }
@@ -267,11 +283,22 @@ Describe 'Offline preprovision and postprovision hooks' {
     $env:DEVICE_DISABLE_ENABLED = 'true'
     $env:DEVICE_DELETE_ENABLED = 'true'
     $env:INTUNE_CHECKIN_ATTRIBUTE_NUMBER = '14'
+    $env:LOGIC_APP_NOTIFICATIONS_ENABLED = 'false'
+    $env:LOGIC_APP_NOTIFY_ON_SUCCESS = 'false'
+    $env:LOGIC_APP_NOTIFY_ON_FAILURE = 'false'
+    $env:LOGIC_APP_NOTIFY_ON_NO_ACTION = 'true'
     $preview = Approve-OfflinePreview $fixture
     $preview.mode | Should -Be 'fresh'
     $preview.effective.DisableEnabled | Should -Be 'false'
     $preview.effective.IntuneCheckInAttributeNumber | Should -Be '0'
+    $preview.notificationEffects.destination | Should -Be 'pending-provisioning'
     Invoke-OfflinePost | Should -Match 'Verified schedule link'
+    $defaults = Get-DeviceCleanupLiteralDefaults $fixture.content
+    $defaults.NotificationsEnabled | Should -BeExactly 'true'
+    $defaults.NotifyOnSuccess | Should -BeExactly 'true'
+    $defaults.NotifyOnFailure | Should -BeExactly 'true'
+    $defaults.NotifyOnNoAction | Should -BeExactly 'false'
+    ($defaults.NotificationCallbackUrl -ceq $fixture.callback) | Should -BeTrue
     $fixture.link.id | Should -Be $preview.scheduleLinkId
     $fixture.link.properties.parameters.MaxDisableCount | Should -Be '20'
     $fixture.link.properties.parameters.ExcludedDeviceGroupId | Should -BeIn $fixture.groups.Keys
@@ -354,6 +381,116 @@ Describe 'Offline preprovision and postprovision hooks' {
     @($fixture.writes | Where-Object { $_ -eq 'group' }).Count | Should -Be 2
     @($fixture.writes | Where-Object { $_ -eq 'vault-role' }).Count | Should -Be 2
     $fixture.link.id | Should -Be $preview.scheduleLinkId
+  }
+
+  It 'publishes the exact interrupted draft without reupload (published source present: <HasPublished>)' -ForEach @(
+    @{ HasPublished = $false }
+    @{ HasPublished = $true }
+  ) {
+    $firstPreview = Approve-OfflinePreview $fixture
+    $fixture.failPublish = $true
+    { Invoke-OfflinePost } | Should -Throw '*could not confirm the requested operation*'
+    $draft = $fixture.draft
+    if ($HasPublished) {
+      $fixture.content = $draft.Replace("[string] `$MaxDisableCount = '20'", "[string] `$MaxDisableCount = '12'")
+    }
+    $fixture.failPublish = $false
+    $fixture.writes.Clear()
+    $preview = Approve-OfflinePreview $fixture
+    $preview.mode | Should -Be 'partial'
+    $preview.scheduleLinkId | Should -Be $firstPreview.scheduleLinkId
+    Invoke-OfflinePost | Should -Match 'Verified schedule link'
+    ($fixture.content -ceq $draft) | Should -BeTrue
+    $fixture.link.id | Should -Be $firstPreview.scheduleLinkId
+    $fixture.writes.ToArray() -join ',' | Should -BeExactly 'publish,link'
+  }
+
+  It 'blocks a competing draft over an inert published source in both hooks before any writes' {
+    $null = Approve-OfflinePreview $fixture
+    $null = Invoke-OfflinePost
+    $fixture.link = $null
+    $null = Approve-OfflinePreview $fixture
+    $fixture.resources[$target.runbookId].properties.state = 'Edit'
+    $fixture.draft = $fixture.content.Replace("[string] `$MaxDisableCount = '20'", "[string] `$MaxDisableCount = '12'")
+    $competingDraft = $fixture.draft
+    $fixture.writes.Clear()
+    { & (Join-Path $repo 'scripts/preprovision.ps1') } | Should -Throw '*independent Automation draft*'
+    { Invoke-OfflinePost } | Should -Throw '*independent Automation draft*'
+    $fixture.writes.Count | Should -Be 0
+    ($fixture.draft -ceq $competingDraft) | Should -BeTrue
+    $fixture.link | Should -BeNullOrEmpty
+  }
+
+  It 'stops before grants or upload if a draft appears during lock creation' {
+    $null = Approve-OfflinePreview $fixture
+    $fixture.draftDuringLock = 'Synthetic competing draft'
+    { Invoke-OfflinePost } | Should -Throw '*runbook state changed after review*'
+    $fixture.writes | Should -Not -Contain 'vault-role'
+    $fixture.writes | Should -Not -Contain 'app-role'
+    $fixture.writes | Should -Not -Contain 'draft'
+    $fixture.draft | Should -BeExactly $fixture.draftDuringLock
+  }
+
+  It 'reports only the verified linked destination and uses a pin over a different published default' {
+    $null = Approve-OfflinePreview $fixture
+    $null = Invoke-OfflinePost
+    $otherCallback = 'https://other.example.test/trigger?sig=offline-other-signature'
+    $fixture.content = $fixture.content.Replace($fixture.callback, $otherCallback)
+    $fixture.link.properties.parameters.NotificationCallbackUrl = $fixture.callback
+    $preview = Approve-OfflinePreview $fixture
+    $preview.notificationEffects.workflow | Should -Be $target.workflow
+    $preview.notificationEffects.destination | Should -Be 'verified'
+    $fixture.writes.Clear()
+    $hookOutput = Invoke-OfflinePost *>&1
+    ($preview | ConvertTo-Json -Depth 20 -Compress) | Should -Not -Match 'https://(reviewed|other)\.example\.test|offline-(reviewed|other)-signature'
+    ($hookOutput | Out-String) | Should -Not -Match 'https://(reviewed|other)\.example\.test|offline-(reviewed|other)-signature'
+    $fixture.writes.Count | Should -Be 0
+    $fixture.content.Contains($otherCallback) | Should -BeTrue
+  }
+
+  It 'routes an unverified linked callback to maintenance without disclosing either URL (<Case>)' -ForEach @(
+    @{ Case = 'published default mismatch' }
+    @{ Case = 'schedule pin mismatch' }
+    @{ Case = 'empty effective pin' }
+    @{ Case = 'lookup failed' }
+  ) {
+    $null = Approve-OfflinePreview $fixture
+    $null = Invoke-OfflinePost
+    $null = Approve-OfflinePreview $fixture
+    $otherCallback = 'https://other.example.test/trigger?sig=offline-other-signature'
+    switch ($Case) {
+      'published default mismatch' { $fixture.content = $fixture.content.Replace($fixture.callback, $otherCallback) }
+      'schedule pin mismatch' { $fixture.link.properties.parameters.NotificationCallbackUrl = $otherCallback }
+      'empty effective pin' { $fixture.link.properties.parameters.NotificationCallbackUrl = '' }
+      'lookup failed' { $fixture.callbackDenied = $true }
+    }
+    $fixture.writes.Clear()
+    foreach ($hook in @('preprovision', 'postprovision')) {
+      $messages = [Collections.Generic.List[string]]::new()
+      try {
+        & (Join-Path $repo "scripts/$hook.ps1") *>&1 | ForEach-Object { $messages.Add([string] $_) }
+      }
+      catch { $messages.Add($_.Exception.Message) }
+      $diagnostic = $messages -join ' '
+      $diagnostic | Should -Match 'notification destination.*controlled maintenance'
+      $diagnostic | Should -Not -Match 'DEVICE_CLEANUP_PREVIEW|https://(reviewed|other)\.example\.test|offline-(reviewed|other)-signature'
+    }
+    $fixture.writes.Count | Should -Be 0
+    $fixture.link | Should -Not -BeNullOrEmpty
+  }
+
+  It 'preserves a linked schedule with notifications pinned off when callback lookup is unavailable' {
+    $null = Approve-OfflinePreview $fixture
+    $null = Invoke-OfflinePost
+    $fixture.link.properties.parameters.NotificationsEnabled = 'false'
+    $fixture.callbackDenied = $true
+    $preview = Approve-OfflinePreview $fixture
+    $preview.notificationEffects.enabled | Should -BeFalse
+    $preview.notificationEffects.workflow | Should -BeNullOrEmpty
+    $preview.notificationEffects.destination | Should -Be 'disabled'
+    $fixture.writes.Clear()
+    Invoke-OfflinePost | Should -Match 'Verified schedule link'
+    $fixture.writes.Count | Should -Be 0
   }
 
   It 'checks the same exact link after an accepted PUT loses its response' {

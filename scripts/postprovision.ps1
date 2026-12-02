@@ -58,26 +58,6 @@ function Get-ArmAccessToken {
   return $token
 }
 
-function Get-LogicAppCallbackUrl {
-  param(
-    [Parameter(Mandatory = $true)]
-    [string] $SubscriptionId,
-    [Parameter(Mandatory = $true)]
-    [string] $ResourceGroupName,
-    [Parameter(Mandatory = $true)]
-    [string] $WorkflowName
-  )
-
-  $url = "https://management.azure.com/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroupName/providers/Microsoft.Logic/workflows/$WorkflowName/triggers/manual/listCallbackUrl?api-version=2019-05-01"
-  $response = az rest --method post --url $url --query '{value:value}' --output json --only-show-errors | ConvertFrom-Json
-  Assert-NativeCommandSucceeded -Description 'Resolving the verified notification callback'
-  if ($null -eq $response -or [string]::IsNullOrWhiteSpace($response.value)) {
-    throw "Unable to resolve the callback URL for Logic App workflow '$WorkflowName'."
-  }
-
-  return $response.value
-}
-
 function Get-GroupMailNickname {
   param(
     [Parameter(Mandatory = $true)]
@@ -288,6 +268,17 @@ function Assert-DeviceCleanupRunbookContent {
   if ($actual -cne $Expected.Replace("`r`n", "`n")) { throw "Runbook content changed at '$Path'. $DeviceCleanupMigration" }
 }
 
+function Assert-DeviceCleanupRunbookDraftState {
+  param($Inventory, $Review)
+
+  $runbookId = $Inventory.target.runbookId
+  $runbook = Get-DeviceCleanupArmResource $runbookId '2024-10-23'
+  if ($runbook.properties.state -ne $Inventory.assets.r.properties.state) {
+    throw "The runbook state changed after review. $DeviceCleanupMigration"
+  }
+  if ($Review.draft) { Assert-DeviceCleanupRunbookContent "$runbookId/draft/content" $Review.draft }
+}
+
 function Get-DeviceCleanupAssignments {
   param($Id)
 
@@ -384,11 +375,6 @@ $defenderSp = if ($review.plan.defenderPermissions.Count) {
 }
 $existingAssignments = [System.Collections.ArrayList]::new()
 foreach ($assignment in @(Get-DeviceCleanupAssignments $principalId)) { [void] $existingAssignments.Add($assignment) }
-$callbackUrl = ''
-if (-not $inventory.link -and $target.workflow) {
-  $callbackUrl = Get-LogicAppCallbackUrl -SubscriptionId $context.subscriptionId -ResourceGroupName $target.resourceGroup -WorkflowName $target.workflow
-}
-
 # Run the same review again after the slow reads and immediately before the first mutation.
 $verifiedContext = Get-DeviceCleanupContext
 if (($verifiedContext | ConvertTo-Json -Compress) -cne ($context | ConvertTo-Json -Compress)) { throw 'Azure CLI context changed after review.' }
@@ -402,6 +388,15 @@ if (-not $inventory.link -and (-not $cadence.enabled -or -not $inventory.assets.
   throw "The inert schedule is disabled or its next run is too close for verified attachment. $DeviceCleanupMigration"
 }
 
+$jobParameters = $review.job
+$content = if ($inventory.link) { $review.published }
+elseif ($review.draft) { $review.draft }
+else {
+  $callbackUrl = if ($target.workflow) { Get-DeviceCleanupNotificationCallback $context $target }
+  New-DeviceCleanupInertRunbookContent $context $target $values $jobParameters $callbackUrl
+}
+if (-not $inventory.link) { Assert-DeviceCleanupRunbookDraftState $inventory $review }
+
 $lockPresent = Get-DeviceCleanupLocks $context $target $true
 if ($values.enableDeleteLock -and -not $lockPresent) {
   Ensure-DeleteLock -SubscriptionId $context.subscriptionId -ResourceGroupName $target.resourceGroup
@@ -411,6 +406,12 @@ if ($values.enableDeleteLock -and -not $lockPresent) {
 $groupIds = @{}
 foreach ($key in $review.groups.Keys) { $groupIds[$key] = New-DeviceCleanupGroup $review.groups[$key] }
 
+if (-not $inventory.link -and -not $jobParameters.ExcludedDeviceGroupId) {
+  $jobParameters.ExcludedDeviceGroupId = $groupIds.exclusion
+  $content = New-DeviceCleanupInertRunbookContent $context $target $values $jobParameters $callbackUrl
+}
+if (-not $inventory.link) { Assert-DeviceCleanupRunbookDraftState $inventory $review }
+
 Ensure-DeviceCleanupVaultRole $context.subscriptionId $target.vaultId $principalId ServicePrincipal 'Key Vault Secrets Officer'
 Ensure-DeviceCleanupVaultRole $context.subscriptionId $target.vaultId $groupIds.recovery Group 'Key Vault Secrets User'
 Ensure-AppRoleAssignments -PrincipalId $principalId -ResourceServicePrincipal $graphSp -PermissionNames $review.plan.graphPermissions -ExistingAssignments $existingAssignments
@@ -418,71 +419,19 @@ if ($defenderSp) {
   Ensure-AppRoleAssignments -PrincipalId $principalId -ResourceServicePrincipal $defenderSp -PermissionNames $review.plan.defenderPermissions -ExistingAssignments $existingAssignments
 }
 
-$jobParameters = $review.job
-$jobParameters.ExcludedDeviceGroupId = $groupIds.exclusion
-$replacements = @{
-  DEVICE_ARCHIVE_KEY_VAULT_NAME = $jobParameters.KeyVaultName
-  DEVICE_SECRET_PREFIX = $jobParameters.SecretNamePrefix
-  DEVICE_DISABLE_AFTER_DAYS = $jobParameters.DisableAfterDays
-  DEVICE_DELETE_AFTER_DAYS = $jobParameters.DeleteAfterDays
-  DEVICE_MAX_DISABLE_COUNT = $jobParameters.MaxDisableCount
-  DEVICE_MAX_DELETE_COUNT = $jobParameters.MaxDeleteCount
-  DEVICE_DISABLE_ENABLED = $jobParameters.DisableEnabled
-  DEVICE_DELETE_ENABLED = $jobParameters.DeleteEnabled
-  EXCLUSION_DEVICE_GROUP_ID = $jobParameters.ExcludedDeviceGroupId
-  INTUNE_CHECKIN_ATTRIBUTE_NUMBER = $jobParameters.IntuneCheckInAttributeNumber
-  PRIMARY_ARCHIVE_USER_COLLECTION_ENABLED = $jobParameters.PrimaryArchiveUserCollectionEnabled
-  DEFENDER_CHECKIN_ATTRIBUTE_NUMBER = $jobParameters.DefenderCheckInAttributeNumber
-  ADVANCED_HUNTING_ENABLED = $jobParameters.AdvancedHuntingEnabled
-  ADVANCED_HUNTING_LOOKBACK_DAYS = $jobParameters.AdvancedHuntingLookbackDays
-  LOGIC_APP_NOTIFICATIONS_ENABLED = $outputs.LOGIC_APP_NOTIFICATIONS_ENABLED.value
-  LOGIC_APP_NOTIFICATION_CALLBACK_URL = $callbackUrl
-  LOGIC_APP_NOTIFY_ON_SUCCESS = $outputs.LOGIC_APP_NOTIFY_ON_SUCCESS.value
-  LOGIC_APP_NOTIFY_ON_FAILURE = $outputs.LOGIC_APP_NOTIFY_ON_FAILURE.value
-  LOGIC_APP_NOTIFY_ON_NO_ACTION = $outputs.LOGIC_APP_NOTIFY_ON_NO_ACTION.value
-  AZURE_ENV_NAME = $target.environment
-  AZURE_SUBSCRIPTION_ID = $context.subscriptionId
-  AZURE_RESOURCE_GROUP = $target.resourceGroup
-  AUTOMATION_ACCOUNT_NAME = $target.automationAccount
-  AUTOMATION_RUNBOOK_NAME = $target.runbook
-}
-if ($inventory.link) {
-  # Keep the exact original defaults, including those hidden by pins. Secret defaults
-  # stay in memory and are never included in the preview or diagnostics.
-  $templateAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot '../runbooks/DeviceCleanup.ps1'), [ref] $null, [ref] $null)
-  foreach ($parameter in $templateAst.ParamBlock.Parameters) {
-    $literal = $parameter.DefaultValue.Value
-    if ($literal -match '^__([A-Z][A-Z_]+)__$') {
-      $replacements[$Matches[1]] = $review.defaults[$parameter.Name.VariablePath.UserPath]
-    }
-  }
-}
-$template = Get-Content -LiteralPath (Join-Path $PSScriptRoot '../runbooks/DeviceCleanup.ps1') -Raw
-$content = [regex]::Replace($template, "'__([A-Z][A-Z_]+)__'", {
-  param($match)
-  $key = $match.Groups[1].Value
-  if (-not $replacements.ContainsKey($key)) { throw "Missing runbook input '$key'." }
-  "'" + $replacements[$key].Replace("'", "''") + "'"
-}).Replace("`r`n", "`n")
 Assert-DeviceCleanupLinkAndCadence $inventory $cadence
 if ($review.published) {
   Assert-DeviceCleanupRunbookContent "$($target.runbookId)/content" $review.published
 }
 
 if ($content -cne $review.published -or $review.draft) {
-  if ($review.draft) {
-    Assert-DeviceCleanupRunbookContent "$($target.runbookId)/draft/content" $review.draft
-  }
-  else {
-    $runbook = Get-DeviceCleanupArmResource $target.runbookId '2024-10-23'
-    if ($runbook.properties.state -ne $inventory.assets.r.properties.state) { throw "The runbook state changed before upload. $DeviceCleanupMigration" }
-  }
+  Assert-DeviceCleanupRunbookDraftState $inventory $review
   if ($content -cne $review.draft) {
     Invoke-DeviceCleanupAutomationWrite -Path "$($target.runbookId)/draft/content" -Method PUT -Body $content -ContentType 'text/plain; charset=utf-8'
   }
-  Assert-DeviceCleanupRunbookContent "$($target.runbookId)/draft/content" $content
   Assert-DeviceCleanupLinkAndCadence $inventory $cadence
   if ($review.published) { Assert-DeviceCleanupRunbookContent "$($target.runbookId)/content" $review.published }
+  Assert-DeviceCleanupRunbookContent "$($target.runbookId)/draft/content" $content
   Invoke-DeviceCleanupAutomationWrite -Path "$($target.runbookId)/publish" -Method POST
 }
 $runbook = Get-DeviceCleanupArmResource $target.runbookId '2024-10-23'
