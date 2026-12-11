@@ -380,6 +380,7 @@ Describe 'Offline preprovision and postprovision hooks' {
   It 'rejects a runbook with a parser error outside its parameter block before any postprovision writes' {
     $source = Get-Content -Raw (Join-Path $repo 'runbooks/DeviceCleanup.ps1')
     $fixture.invalidSource = "$source`nif (`$true) {`n"
+    Mock Get-Content { [IO.File]::ReadAllText($LiteralPath) }
     Mock Get-Content { $fixture.invalidSource } -ParameterFilter { $LiteralPath -like '*runbooks/DeviceCleanup.ps1' }
     $null = Approve-OfflinePreview $fixture
     { Invoke-OfflinePost } | Should -Throw '*runbook template*'
