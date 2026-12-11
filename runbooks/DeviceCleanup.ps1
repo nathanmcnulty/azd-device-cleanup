@@ -326,22 +326,42 @@ function Get-GraphObject {
 function Get-GraphCollection {
     param(
         [Parameter(Mandatory = $true)]
-        [string] $Uri
+        [string] $Uri,
+        [switch] $RequireCompleteResponse
     )
 
     $token = Get-ManagedIdentityToken -ResourceUrl $script:GraphResourceUrl
     $items = @()
     $next = $Uri
 
+    $visited = @{}
     while (-not [string]::IsNullOrWhiteSpace($next)) {
+        if ($RequireCompleteResponse) {
+            $pageUri = [Uri]::new($next)
+            if ($pageUri.Scheme -cne 'https' -or $pageUri.Host -ine 'graph.microsoft.com' -or $pageUri.Port -ne 443 -or
+                $pageUri.AbsolutePath -cne ([Uri] $Uri).AbsolutePath -or $pageUri.UserInfo -or $pageUri.Fragment -or
+                $visited.ContainsKey($next)) {
+                throw 'Exclusion membership returned an invalid continuation URI.'
+            }
+            $visited[$next] = $true
+        }
+
         $response = Invoke-JsonRestMethod -Method 'GET' -Uri $next -AccessToken $token
 
+        if ($RequireCompleteResponse -and ($null -eq $response -or
+            $response.PSObject.Properties.Name -notcontains 'value' -or $response.value -isnot [array])) {
+            throw 'Exclusion membership returned an invalid collection.'
+        }
         if ($response.PSObject.Properties.Name -contains 'value') {
             $items += @($response.value)
         }
 
         $next = if ($response.PSObject.Properties.Name -contains '@odata.nextLink') {
-            $response.'@odata.nextLink'
+            $link = $response.'@odata.nextLink'
+            if ($RequireCompleteResponse -and ($link -isnot [string] -or [string]::IsNullOrWhiteSpace($link))) {
+                throw 'Exclusion membership returned an invalid continuation URI.'
+            }
+            $link
         }
         else {
             $null
@@ -582,13 +602,17 @@ function Get-ExcludedDeviceIdSet {
         return $null
     }
 
-    $select = [Uri]::EscapeDataString('id,deviceId,displayName')
-    $uri = "https://graph.microsoft.com/v1.0/groups/$GroupId/members/microsoft.graph.device?`$select=$select"
-    $excludedDevices = @(Get-GraphCollection -Uri $uri)
+    $parsedId = [guid]::Empty
+    if (-not [guid]::TryParseExact($GroupId, 'D', [ref] $parsedId)) {
+        throw 'The configured exclusion group object ID is invalid.'
+    }
+
+    $uri = "https://graph.microsoft.com/v1.0/groups/$GroupId/members/microsoft.graph.device?`$select=id"
+    $excludedDevices = @(Get-GraphCollection -Uri $uri -RequireCompleteResponse)
     $set = @{}
     foreach ($device in $excludedDevices) {
-        if ([string]::IsNullOrWhiteSpace($device.id)) {
-            continue
+        if ($null -eq $device -or $device.id -isnot [string] -or -not [guid]::TryParseExact($device.id, 'D', [ref] $parsedId)) {
+            throw 'Exclusion membership returned an invalid device object ID.'
         }
 
         $set[$device.id.Trim().ToLowerInvariant()] = $true
@@ -1517,6 +1541,9 @@ function Get-DeviceCleanupSettings {
 
     $resolvedDisableAfterDays = Get-IntegerInput -Name 'DisableAfterDays' -Value $DisableAfterDays
     $resolvedDeleteAfterDays = Get-IntegerInput -Name 'DeleteAfterDays' -Value $DeleteAfterDays
+    if ($resolvedDisableAfterDays -lt 1 -or $resolvedDeleteAfterDays -lt 1) {
+        throw 'DisableAfterDays and DeleteAfterDays must each be at least 1.'
+    }
     if ($resolvedDeleteAfterDays -le $resolvedDisableAfterDays) {
         throw "DeleteAfterDays must be greater than DisableAfterDays. Current values: disable=$resolvedDisableAfterDays, delete=$resolvedDeleteAfterDays."
     }
@@ -1711,7 +1738,7 @@ function Get-DeviceLifecycleAction {
     )
 
     $inactiveDays = $CheckInData.EffectiveHeartbeat.InactiveDays
-    if ($null -eq $inactiveDays) {
+    if ($null -eq $inactiveDays -or $Device.accountEnabled -isnot [bool]) {
         return $null
     }
 
@@ -1736,6 +1763,65 @@ function Get-DeviceLifecycleAction {
     return $null
 }
 
+function Assert-DeviceLifecycleEligibility {
+    param(
+        [Parameter(Mandatory = $true)][object] $Candidate,
+        [AllowNull()][string] $ExclusionGroupId
+    )
+
+    $device = $Candidate.Device
+    $parsedId = [guid]::Empty
+    if (-not [guid]::TryParseExact($device.id, 'D', [ref] $parsedId) -or
+        -not [guid]::TryParseExact($device.deviceId, 'D', [ref] $parsedId)) {
+        throw 'Lifecycle candidate has an invalid Entra identity.'
+    }
+
+    try {
+        $excludedDevices = Get-ExcludedDeviceIdSet -GroupId $ExclusionGroupId
+        if (-not [string]::IsNullOrWhiteSpace($ExclusionGroupId) -and $excludedDevices -isnot [hashtable]) {
+            throw 'Could not verify exclusion membership.'
+        }
+        $uri = "https://graph.microsoft.com/v1.0/devices/$($device.id)?`$select=id,deviceId,accountEnabled,approximateLastSignInDateTime"
+        $token = Get-ManagedIdentityToken -ResourceUrl $script:GraphResourceUrl
+        $current = Invoke-JsonRestMethod -Method 'GET' -Uri $uri -AccessToken $token
+    }
+    catch {
+        throw 'Could not refresh Entra device state and exclusion membership.'
+    }
+
+    if ($null -ne $excludedDevices -and $excludedDevices.ContainsKey($device.id)) {
+        throw 'The device is now in the configured exclusion group.'
+    }
+
+    $requiredProperties = @('id', 'deviceId', 'accountEnabled', 'approximateLastSignInDateTime')
+    if ($null -eq $current -or @($requiredProperties | Where-Object { $_ -notin $current.PSObject.Properties.Name }).Count -gt 0 -or
+        $current.id -isnot [string] -or $current.id -ine $device.id -or
+        $current.deviceId -isnot [string] -or $current.deviceId -ine $device.deviceId -or
+        $current.accountEnabled -isnot [bool] -or $current.accountEnabled -ne ($Candidate.Action -eq 'Disable')) {
+        throw 'The refreshed Entra identity or account state is missing, invalid, or changed.'
+    }
+
+    # The lifecycle decision used this Entra timestamp and the run's other heartbeat snapshots.
+    try {
+        $previousSignIn = $device.approximateLastSignInDateTime
+        $currentSignIn = $current.approximateLastSignInDateTime
+        foreach ($timestamp in @($previousSignIn, $currentSignIn)) {
+            if ($null -ne $timestamp -and $timestamp -isnot [datetime] -and $timestamp -isnot [datetimeoffset] -and
+                ($timestamp -isnot [string] -or $timestamp -cnotmatch '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,7})?(Z|[+-]\d{2}:\d{2})$')) {
+                throw 'Invalid Entra sign-in timestamp.'
+            }
+        }
+        $previous = if ($null -ne $previousSignIn) { ([datetimeoffset] $previousSignIn).UtcDateTime }
+        $refreshed = if ($null -ne $currentSignIn) { ([datetimeoffset] $currentSignIn).UtcDateTime }
+    }
+    catch {
+        throw 'Could not verify the Entra sign-in timestamp.'
+    }
+    if ($previous -ne $refreshed) {
+        throw 'The Entra sign-in timestamp changed after lifecycle selection.'
+    }
+}
+
 function Sync-DeviceCheckInAttributes {
     param(
         [Parameter(Mandatory = $true)]
@@ -1751,7 +1837,9 @@ function Sync-DeviceCheckInAttributes {
         [bool] $DefenderApiAvailable = $true,
         [bool] $AdvancedHuntingAvailable = $true,
         [AllowNull()]
-        [hashtable] $AdvancedHuntingIndex
+        [hashtable] $AdvancedHuntingIndex,
+        [AllowNull()]
+        [hashtable] $ExcludedDeviceIdSet
     )
 
     if (($Settings.IntuneCheckInAttributeNumber -le 0) -and ($Settings.DefenderCheckInAttributeNumber -le 0)) {
@@ -1765,6 +1853,9 @@ function Sync-DeviceCheckInAttributes {
     $updatedCount = 0
     $restrictedManagementUnitSkippedCount = 0
     foreach ($device in $Devices) {
+        if ($null -ne $ExcludedDeviceIdSet -and $ExcludedDeviceIdSet.ContainsKey($device.id.Trim())) {
+            continue
+        }
         $displayName = if ([string]::IsNullOrWhiteSpace($device.displayName)) { '<unnamed-device>' } else { $device.displayName }
         $checkInData = $null
         try {
@@ -2098,7 +2189,7 @@ function Invoke-DeviceCleanupJob {
             }
         }
 
-        $syncResult = Sync-DeviceCheckInAttributes -Devices $devices -Settings $settings -ReferenceTime $nowUtc -ManagedDeviceIndex $managedDeviceIndex -MachineIndex $machineIndex -DefenderApiAvailable $defenderApiAvailable -AdvancedHuntingAvailable $advancedHuntingAvailable -AdvancedHuntingIndex $advancedHuntingIndex
+        $syncResult = Sync-DeviceCheckInAttributes -Devices $devices -Settings $settings -ReferenceTime $nowUtc -ManagedDeviceIndex $managedDeviceIndex -MachineIndex $machineIndex -DefenderApiAvailable $defenderApiAvailable -AdvancedHuntingAvailable $advancedHuntingAvailable -AdvancedHuntingIndex $advancedHuntingIndex -ExcludedDeviceIdSet $excludedDeviceIdSet
         $summary.counts.intuneDefenderAttributeUpdates = $syncResult.UpdatedCount
         $summary.counts.restrictedManagementUnitSkipped = $syncResult.RestrictedManagementUnitSkippedCount
         if (($settings.IntuneCheckInAttributeNumber -gt 0) -or ($settings.DefenderCheckInAttributeNumber -gt 0)) {
@@ -2165,7 +2256,11 @@ function Invoke-DeviceCleanupJob {
         Assert-DisableBatchSafety -CandidateCount $disableCandidates.Count -MaxDisableCount $settings.MaxDisableCount `
             -DisableEnabled $settings.DisableEnabled -OverrideCount $settings.DisableBatchOverrideCount
         if ($deleteCandidates.Count -gt $settings.MaxDeleteCount) {
-            throw "Safety threshold reached. Found $($deleteCandidates.Count) delete candidates which exceeds the configured maximum of $($settings.MaxDeleteCount)."
+            $message = "Safety threshold reached. Found $($deleteCandidates.Count) delete candidates which exceeds the configured maximum of $($settings.MaxDeleteCount)."
+            if ($settings.DeleteEnabled) {
+                throw $message
+            }
+            Write-Warning "$message Deletion is disabled. Continuing with eligible disables and dry-run reporting."
         }
 
         if ($candidates.Count -eq 0) {
@@ -2192,6 +2287,7 @@ function Invoke-DeviceCleanupJob {
 
             try {
                 Write-Output "Disabling '$displayName' ($($device.id)) after $($candidate.InactiveDays) inactive day(s). EffectiveHeartbeat=$($candidate.HeartbeatSource)@$($candidate.HeartbeatTimestamp)"
+                Assert-DeviceLifecycleEligibility -Candidate $candidate -ExclusionGroupId $settings.ExclusionGroupId
                 Disable-EntraDevice -EntraObjectId $device.id
                 Write-Output "Disabled '$displayName' ($($device.id))."
                 $summary.results.disabledDevices += @(New-DeviceCleanupActionRecord -Device $device -Candidate $candidate -Mode 'Executed' -ArchiveResult $null)
@@ -2233,10 +2329,14 @@ function Invoke-DeviceCleanupJob {
             }
 
             $archiveResult = $null
-            $failedPhase = 'Archive'
+            $failedPhase = 'DeleteEligibility'
             try {
+                Assert-DeviceLifecycleEligibility -Candidate $candidate -ExclusionGroupId $settings.ExclusionGroupId
+                $failedPhase = 'Archive'
                 Write-Output "Archiving '$displayName' ($($device.id)) before deletion after $($candidate.InactiveDays) inactive day(s). EffectiveHeartbeat=$($candidate.HeartbeatSource)@$($candidate.HeartbeatTimestamp)"
                 $archiveResult = Save-DeviceArchive -Device $device -Settings $settings -CleanupRunId $cleanupRunId -Candidate $candidate -CheckInData $checkInData
+                $failedPhase = 'DeleteEligibility'
+                Assert-DeviceLifecycleEligibility -Candidate $candidate -ExclusionGroupId $settings.ExclusionGroupId
                 $failedPhase = 'Delete'
                 Remove-EntraDevice -EntraObjectId $device.id
                 Write-Output "Archived and deleted '$displayName'. Secret=$($archiveResult.SecretName); LAPS=$($archiveResult.LapsCredentialCount); BitLockerKeys=$($archiveResult.BitLockerKeyCount)"

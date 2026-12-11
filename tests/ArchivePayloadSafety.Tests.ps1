@@ -138,6 +138,7 @@ Describe 'Archive payload size safety' {
             })
         }
 
+        Mock Assert-DeviceLifecycleEligibility {}
         Mock Get-DeviceCleanupSettings {
             [pscustomobject]@{
                 VaultName = 'archive-vault'; EnvironmentName = 'offline-test'; SubscriptionId = '00000000-0000-0000-0000-000000000001'
