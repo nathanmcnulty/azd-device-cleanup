@@ -2,10 +2,8 @@ Describe 'Compiled notification workflow contract' {
     BeforeAll {
         $root=Split-Path $PSScriptRoot -Parent
         . (Join-Path $PSScriptRoot 'helpers/NotificationExpressionModel.ps1')
-        # Compile the real production Bicep, not a hand-maintained workflow fixture.
-        $json=& az bicep build --file (Join-Path $root 'infra/main.bicep') --stdout --only-show-errors
-        if($LASTEXITCODE){throw 'Production notification template compilation failed.'}
-        $template=($json -join "`n")|ConvertFrom-Json -Depth 100 -DateKind String
+        # CI verifies byte parity with the production Bicep before running Pester.
+        $template=Get-Content (Join-Path $root 'infra/main.json') -Raw | ConvertFrom-Json -Depth 100 -DateKind String
         $workflowTemplates=@($template.resources|Where-Object type -eq 'Microsoft.Resources/deployments'|ForEach-Object {$_.properties.template}|Where-Object { @($_.resources|Where-Object type -eq 'Microsoft.Logic/workflows').Count -gt 0 })
         if($workflowTemplates.Count -ne 1){throw 'Expected exactly one production notification child template.'}
         $script:workflowTemplate=$workflowTemplates[0]

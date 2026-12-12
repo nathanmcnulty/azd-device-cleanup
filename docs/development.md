@@ -19,11 +19,21 @@ if ($errors.Count) { throw ($errors | Format-List | Out-String) }
 Install-Module Pester -RequiredVersion 6.2.0 -Scope CurrentUser -Force
 Import-Module Pester -RequiredVersion 6.2.0 -Force
 $result = Invoke-Pester -Path ./tests -PassThru
-if ($null -eq $result -or $result.Result -ne 'Passed' -or $result.TotalCount -eq 0 -or $result.SkippedCount -or $result.InconclusiveCount -or $result.NotRunCount) {
+if ($null -eq $result -or $result.Result -ne 'Passed' -or $result.PassedCount -le 0 -or
+    $result.PassedCount -ne $result.TotalCount -or $result.FailedCount -ne 0 -or
+    $result.FailedBlocksCount -ne 0 -or $result.FailedContainersCount -ne 0 -or
+    $result.SkippedCount -ne 0 -or $result.InconclusiveCount -ne 0 -or $result.NotRunCount -ne 0) {
   throw 'Every registered device safety test must pass without omissions.'
 }
 
-az bicep build --file .\infra\main.bicep
+az bicep install --version v0.46.1
+if ($LASTEXITCODE -ne 0) { throw 'Bicep installation failed.' }
+$bicepVersion = az bicep version
+if ($LASTEXITCODE -ne 0 -or $bicepVersion -notmatch '^Bicep CLI version 0\.46\.1(?:\s|$)') {
+  throw 'Expected Bicep CLI v0.46.1.'
+}
+az bicep build --file .\infra\main.bicep --no-restore
+if ($LASTEXITCODE -ne 0) { throw 'Bicep compilation failed.' }
 git diff --exit-code -- .\infra\main.json
 ```
 

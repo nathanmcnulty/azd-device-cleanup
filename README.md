@@ -34,7 +34,7 @@ azd init -t nathanmcnulty/azd-device-cleanup && azd up
 
 The command deploys Azure resources, grants workload permissions, creates or reuses the configured Entra groups, publishes the runbook, and links its schedule. The default schedule is active, so continue directly to [verification](#verify-the-deployment).
 
-For a deliberately inert first deployment, initialize the template, set `disableEnabled` to `false` in `infra/main.parameters.json`, and then run `azd up`. See [configuration](docs/configuration.md#safe-pilot) for the staged pilot.
+For an inert first deployment, initialize the template, turn off both lifecycle actions and both attribute slots, and run the offline parameter check before deployment. [Safe pilot configuration](docs/configuration.md#safe-pilot)
 
 ## What gets deployed
 

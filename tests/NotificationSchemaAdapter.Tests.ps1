@@ -55,9 +55,8 @@ Describe 'Compiled provider adapter differential contract' {
         function Invoke-WebRequest {throw 'Offline adapter tests forbid HTTP.'}
         $root=Split-Path $PSScriptRoot -Parent
         . (Join-Path $PSScriptRoot 'helpers/NotificationExpressionModel.ps1')
-        $json=& az bicep build --file (Join-Path $root 'infra/main.bicep') --stdout --only-show-errors
-        if($LASTEXITCODE){throw 'Adapter compilation failed.'}
-        $template=($json -join "`n")|ConvertFrom-Json -Depth 100 -DateKind String
+        # CI verifies byte parity with the production Bicep before running Pester.
+        $template=Get-Content (Join-Path $root 'infra/main.json') -Raw | ConvertFrom-Json -Depth 100 -DateKind String
         $child=@($template.resources|Where-Object type -eq 'Microsoft.Resources/deployments'|ForEach-Object {$_.properties.template}|Where-Object {@($_.resources|Where-Object type -eq 'Microsoft.Logic/workflows').Count -gt 0})[0]
         $workflow=@($child.resources|Where-Object type -eq 'Microsoft.Logic/workflows')[0]
         $definition=Resolve-TestCompiledArmValue $workflow.properties.definition $child.variables

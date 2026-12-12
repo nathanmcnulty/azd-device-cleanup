@@ -15,6 +15,7 @@ Describe 'Disable batch safety limit' {
         $script:overrideCount = $null
         $script:disableEnabled = $true
         $script:maxDisableCount = 1
+        Mock Assert-DeviceLifecycleEligibility {}
         Mock Get-DeviceCleanupSettings {
             [pscustomobject]@{
                 EnvironmentName = 'offline-test'; SubscriptionId = '00000000-0000-0000-0000-000000000001'
