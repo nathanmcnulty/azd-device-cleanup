@@ -43,7 +43,12 @@ jobs:
           Install-Module Pester -RequiredVersion 5.7.1 -Scope CurrentUser -Force -SkipPublisherCheck
           Import-Module Pester -RequiredVersion 5.7.1
           $result = Invoke-Pester -Path ./tests -PassThru
-          if ($result.FailedCount -gt 0 -or $result.TotalCount -eq 0) { throw 'Device action safety tests failed.' }
+          if ($null -eq $result -or $result.Result -ne 'Passed' -or $result.PassedCount -le 0 -or
+              $result.PassedCount -ne $result.TotalCount -or $result.FailedCount -ne 0 -or
+              $result.FailedBlocksCount -ne 0 -or $result.FailedContainersCount -ne 0 -or
+              $result.SkippedCount -ne 0 -or $result.InconclusiveCount -ne 0 -or $result.NotRunCount -ne 0) {
+            throw 'Every registered device safety test must pass without omissions.'
+          }
       - name: Validate JSON
         run: |
           Get-ChildItem -Path . -Recurse -File -Filter *.json | ForEach-Object {
