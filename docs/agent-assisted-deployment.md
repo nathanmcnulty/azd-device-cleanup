@@ -12,10 +12,10 @@ An agent can inspect prerequisites, initialize the template, explain configurati
    azd init -t nathanmcnulty/azd-device-cleanup
    ```
 
-4. Set `disableEnabled=false` and `deleteEnabled=false` in `infra/main.parameters.json`.
+4. Use a new environment. Set `disableEnabled=false`, `deleteEnabled=false`, and both check-in extension-attribute slots to zero. Disable both attribute-driven dynamic groups. Run the offline parameter check before authorizing deployment. [Exact settings and command](configuration.md#safe-pilot)
 5. Review the exact exclusion and recovery group choice, extension-attribute slots, thresholds, notification destination, and cleanup behavior.
 6. Explicitly authorize `azd up` before the agent runs it. Have a **Global Administrator or Privileged Role Administrator** complete or pre-stage Microsoft Graph app-role consent, then complete normal browser or operating-system authentication for the deployment operator yourself.
-7. Run `scripts/preflight.ps1`, review the safe job and authoritative portal state, and add protected devices to the exclusion group.
+7. Verify the four effective action and slot values on the new schedule link before its first occurrence. Populate the exclusion group, then run `scripts/preflight.ps1` and review the safe job and authoritative portal state.
 8. Authorize enabling device disabling separately. Do not enable deletion until a human recovery drill succeeds.
 9. Before cleanup, require the agent to resolve the exact lock, resource group, and created-versus-reused tenant objects.
 

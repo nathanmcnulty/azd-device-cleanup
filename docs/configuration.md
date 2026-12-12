@@ -74,18 +74,26 @@ Add excluded devices directly to that group. The runbook reads the group's direc
 
 ## Safe pilot
 
-For a first deployment that cannot disable or delete devices, set these values in `infra/main.parameters.json`:
+Use a new environment for a first deployment with lifecycle actions and extension-attribute writes disabled. Set these literal values in `infra/main.parameters.json`:
 
-```json
-"disableEnabled": {
-  "value": false
-},
-"deleteEnabled": {
-  "value": false
-}
+| Parameter | Value |
+|---|---|
+| `disableEnabled` | `false` |
+| `deleteEnabled` | `false` |
+| `intuneCheckInExtensionAttributeNumber` | `0` |
+| `defenderCheckInExtensionAttributeNumber` | `0` |
+| `intuneDynamicGroupEnabled` | `false` |
+| `defenderDynamicGroupEnabled` | `false` |
+
+Run the offline check before deploying or scheduling the pilot:
+
+```powershell
+pwsh -NoProfile -File scripts/preflight.ps1 -CheckInertPilotParameters
 ```
 
-Deploy, populate and verify the exclusion group, run `scripts/preflight.ps1`, and inspect the safe job. Enable device disabling only after the selected scope is understood. Keep deletion disabled until the recovery drill succeeds.
+The check reads the local parameter file. Preserve those values in the deployment and verify the effective schedule-link parameters before the first scheduled or manual invocation. Expect `DisableEnabled=false`, `DeleteEnabled=false`, `IntuneCheckInAttributeNumber=0`, and `DefenderCheckInAttributeNumber=0`. Existing schedule links can retain their original parameters. Use a new link for a new pilot and schedule its first occurrence after verification.
+
+Populate and verify the exclusion group, run `scripts/preflight.ps1`, and inspect the safe job. Its explicit inert job parameters apply to that one invocation. Review notification settings separately. Enable device disabling only after reviewing the selected scope. Keep deletion disabled until the recovery drill succeeds. A later attribute-only deployment can leave both lifecycle actions off and explicitly configure reviewed slots.
 
 ## Notification destination
 
