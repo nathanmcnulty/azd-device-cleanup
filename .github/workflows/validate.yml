@@ -54,7 +54,20 @@ jobs:
           Get-ChildItem -Path . -Recurse -File -Filter *.json | ForEach-Object {
             Get-Content $_.FullName -Raw | ConvertFrom-Json -Depth 100 | Out-Null
           }
-      - name: Install Bicep
-        run: az bicep install
-      - name: Build Bicep
-        run: az bicep build --file ./infra/main.bicep --stdout | Out-Null
+      - name: Check generated ARM template parity
+        shell: bash
+        run: |
+          set -euo pipefail
+          scratch="$(mktemp -d)"
+          trap 'rm -rf -- "$scratch"' EXIT
+          bicep="$scratch/bicep"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --retry 3 \
+            --output "$bicep" https://github.com/Azure/bicep/releases/download/v0.46.1/bicep-linux-x64
+          printf '%s  %s\n' '3e011d629ea4311b7a7dd8f0040ab2b1a072ea4ff5d02cb75e0e55a9a6703fb9' "$bicep" | sha256sum --check
+          chmod +x "$bicep"
+          TMPDIR="$scratch" DOTNET_BUNDLE_EXTRACT_BASE_DIR="$scratch/dotnet" \
+            "$bicep" build infra/main.bicep --no-restore --outfile "$scratch/main.json"
+          if ! cmp -s infra/main.json "$scratch/main.json"; then
+            printf '%s\n' 'Regenerate infra/main.json from infra/main.bicep with Bicep v0.46.1.' >&2
+            exit 1
+          fi
