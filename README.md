@@ -10,7 +10,7 @@ This template helps an administrator:
 4. Review cleanup results in Azure Automation and an optional downstream notification workflow.
 
 > [!WARNING]
-> A default deployment sets `disableEnabled=true`, schedules the runbook to start about 15 minutes after deployment, and can disable devices that have been inactive for 90 days. Device deletion is disabled by default. Review the exclusion group and run the safe preflight validation immediately after deployment.
+> A fresh environment schedules candidate discovery with both lifecycle actions off and both check-in attribute slots set to zero. Provisioning still grants workload permissions and creates or reuses tenant groups. Review [configuration and retained teardown effects](docs/configuration.md#before-deploying) before running `azd up`.
 
 ## Quickstart
 
@@ -29,12 +29,10 @@ The hooks reuse the selected Azure CLI session and its normal operating-system b
 ### Deploy
 
 ```powershell
-azd init -t nathanmcnulty/azd-device-cleanup && azd up
+azd init -t nathanmcnulty/azd-device-cleanup
 ```
 
-The command deploys Azure resources, grants workload permissions, creates or reuses the configured Entra groups, publishes the runbook, and links its schedule. The default schedule is active, so continue directly to [verification](#verify-the-deployment).
-
-For an inert first deployment, initialize the template, turn off both lifecycle actions and both attribute slots, and run the offline parameter check before deployment. [Safe pilot configuration](docs/configuration.md#safe-pilot)
+Review the selected Azure CLI account, subscription and tenant. Generate and approve the [deployment preview](docs/configuration.md#review-and-activate) before running `azd up`. Verify the schedule and review candidates before authorizing any later [activation or schedule changes](docs/configuration.md#existing-deployments).
 
 ## What gets deployed
 
@@ -59,10 +57,10 @@ The archive contains privileged recovery material. A separate version-bound meta
 
 | Choice | Default | Administrator impact |
 | --- | --- | --- |
-| Disable stale devices | Enabled after 90 inactive days | Can change Entra device state on the first scheduled run |
+| Disable stale devices | Off, with a 90-day inactivity threshold | Review candidates and explicitly enable disabling |
 | Delete already-disabled devices | Disabled | Must be enabled explicitly; threshold is 120 inactive days |
 | Exclusion group | Created or reused | Direct device members are never disabled or deleted |
-| Intune and Defender enrichment | Extension attributes 14 and 15 | Creates or updates matching dynamic stale-device groups |
+| Intune and Defender enrichment | Both slots set to zero | Select reviewed slots to enable device attribute writes |
 | Advanced hunting | Enabled, 30-day lookback | Adds supplemental heartbeat evidence when licensed |
 | Notifications | Logic App enabled | Run history is retained; downstream webhook is optional |
 | Resource-group lock | Enabled | Must be removed explicitly before `azd down` |

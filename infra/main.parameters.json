@@ -2,6 +2,18 @@
   "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#",
   "contentVersion": "1.0.0.0",
   "parameters": {
+    "environmentName": {
+      "value": "${AZURE_ENV_NAME}"
+    },
+    "location": {
+      "value": "${AZURE_LOCATION}"
+    },
+    "reviewedPlan": {
+      "value": "${DEVICE_CLEANUP_APPROVED_PLAN}"
+    },
+    "provisioningPrincipalId": {
+      "value": "${AZURE_PRINCIPAL_ID}"
+    },
     "cleanupScheduleFrequency": {
       "value": "Day"
     },
@@ -48,16 +60,16 @@
       "value": ""
     },
     "disableEnabled": {
-      "value": true
+      "value": false
     },
     "deleteEnabled": {
       "value": false
     },
     "defenderCheckInExtensionAttributeNumber": {
-      "value": 15
+      "value": 0
     },
     "defenderDynamicGroupEnabled": {
-      "value": true
+      "value": false
     },
     "defenderDynamicGroupName": {
       "value": ""
@@ -69,13 +81,13 @@
       "value": true
     },
     "intuneCheckInExtensionAttributeNumber": {
-      "value": 14
+      "value": 0
     },
     "primaryArchiveUserCollectionEnabled": {
       "value": false
     },
     "intuneDynamicGroupEnabled": {
-      "value": true
+      "value": false
     },
     "intuneDynamicGroupName": {
       "value": ""
