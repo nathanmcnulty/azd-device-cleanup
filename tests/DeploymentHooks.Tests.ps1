@@ -664,15 +664,15 @@ Describe 'Offline preprovision and postprovision hooks' {
     $fixture.content.Contains($otherCallback) | Should -BeTrue
   }
 
-  It 'rejects a notification tenant mismatch in the <Target> before writing' -ForEach @(
-    @{ Target = 'published default' }
-    @{ Target = 'schedule pin' }
+  It 'rejects a notification tenant mismatch in the <MismatchTarget> before writing' -ForEach @(
+    @{ MismatchTarget = 'published default' }
+    @{ MismatchTarget = 'schedule pin' }
   ) {
     $null = Approve-OfflinePreview $fixture
     $null = Invoke-OfflinePost
     $null = Approve-OfflinePreview $fixture
     $otherTenant = [guid]::NewGuid().ToString()
-    if ($Target -eq 'published default') {
+    if ($MismatchTarget -eq 'published default') {
       $fixture.content = $fixture.content.Replace($env:AZURE_TENANT_ID, $otherTenant)
     } else {
       $fixture.link.properties.parameters.TenantId = $otherTenant
