@@ -106,6 +106,11 @@ Describe 'Offline preprovision and postprovision hooks' {
           elseif ($url -match '/jobSchedules\?') {
             $fixture.linkReads++
             $links = @($fixture.link | Where-Object { $_ })
+            if ($fixture.link -and $fixture.nullListedPins) {
+              $links = @(@{ id = $fixture.link.id; properties = (@{} + $fixture.link.properties) })
+              $links[0].properties.parameters = $null
+              if ($fixture.listedWorker) { $links[0].properties.runOn = $fixture.listedWorker }
+            }
             if ($fixture.competing -and $fixture.linkReads -ge $fixture.competing) {
               $links += @{ id = "$($target.automationAccountId)/jobSchedules/00000000-0000-0000-0000-000000000046"; properties = @{ runbook = @{ name = $target.runbook }; schedule = @{ name = $target.schedule }; parameters = @{} } }
             }
@@ -114,7 +119,13 @@ Describe 'Offline preprovision and postprovision hooks' {
             }
             else { @{ value = $links } }
           }
-          elseif ($url -like '*/jobSchedules/*') { $fixture.link }
+          elseif ($url -like '*/jobSchedules/*') {
+            if ($fixture.link -and $fixture.nullExactPins) {
+              $exact = @{ id = $fixture.link.id; properties = (@{} + $fixture.link.properties) }
+              $exact.properties.parameters = $null
+              $exact
+            } else { $fixture.link }
+          }
           elseif ($url -match '/(runtimeEnvironments|runbooks|schedules)\?') {
             $collection = ([uri] $url).AbsolutePath
             @{ value = @($fixture.resources.Values | Where-Object { $_.id.StartsWith("$collection/") }) }
@@ -274,11 +285,13 @@ Describe 'Offline preprovision and postprovision hooks' {
         $fixture.writes.Add('draft')
         $fixture.draft = $Body
         $fixture.resources[$target.runbookId].properties.state = 'Edit'
+        if ($fixture.asyncRunbookWrites) { return @{ StatusCode = 202 } }
       } elseif ($Method -eq 'POST' -and $path -eq "$($target.runbookId)/publish") {
         $fixture.writes.Add('publish')
         if ($fixture.failPublish) { throw 'Synthetic publish failure' }
         $fixture.resources[$target.runbookId].properties.state = 'Published'
         $fixture.content = $fixture.draft
+        if ($fixture.asyncRunbookWrites) { return @{ StatusCode = 202 } }
       } elseif ($Method -eq 'PUT' -and $path -like '*/jobSchedules/*') {
         $fixture.writes.Add('link')
         $parameters = ($Body | ConvertFrom-Json -AsHashtable).properties
@@ -291,6 +304,11 @@ Describe 'Offline preprovision and postprovision hooks' {
           if ($fixture.draftAfterReview -and $fixture.draftReads -ge 3) { $fixture.draftAfterReview }
           else { $fixture.draft }
         } else { $fixture.content }
+        $delayKey = if ($path -like '*/draft/content') { 'asyncDraftReadDelay' } else { 'asyncPublishReadDelay' }
+        if ($content -and $fixture[$delayKey] -gt 0) {
+          $fixture[$delayKey]--
+          $content = $null
+        }
         if (-not $content) {
           $response = [System.Net.Http.HttpResponseMessage]::new([System.Net.HttpStatusCode]::NotFound)
           throw [Microsoft.PowerShell.Commands.HttpResponseException]::new('Synthetic missing runbook content', $response)
@@ -334,6 +352,50 @@ Describe 'Offline preprovision and postprovision hooks' {
     $fixture.writes[-1] | Should -Be 'link'
     $fixture.writes | Should -Contain 'lock'
     $fixture.writes | Should -Contain 'publish'
+  }
+
+  It 'confirms asynchronous runbook writes from the exact content when Azure omits a polling URL' {
+    $fixture.asyncRunbookWrites = $true
+    $fixture.asyncDraftReadDelay = 1
+    $fixture.asyncPublishReadDelay = 1
+    Mock Start-Sleep {}
+    $null = Approve-OfflinePreview $fixture
+    Invoke-OfflinePost | Should -Match 'Verified schedule link'
+    @($fixture.writes | Where-Object { $_ -in 'draft','publish','link' }) | Should -Be @('draft','publish','link')
+    Should -Invoke Start-Sleep -Times 2 -Exactly
+  }
+
+  It 'stops before publication or schedule attachment when asynchronous draft upload cannot be verified' {
+    $fixture.asyncRunbookWrites = $true
+    $fixture.asyncDraftReadDelay = 30
+    Mock Start-Sleep {}
+    $null = Approve-OfflinePreview $fixture
+    { Invoke-OfflinePost } | Should -Throw '*Automation could not confirm*'
+    @($fixture.writes | Where-Object { $_ -in 'draft','publish','link' }) | Should -Be @('draft')
+  }
+
+  It 'verifies a new association by exact pins when the Azure list summary omits them' {
+    $fixture.nullListedPins = $true
+    $preview = Approve-OfflinePreview $fixture
+    Invoke-OfflinePost | Should -Match 'Verified schedule link'
+    $fixture.link.id | Should -BeExactly $preview.scheduleLinkId
+    $fixture.link.properties.parameters.DisableEnabled | Should -BeExactly 'false'
+    $fixture.link.properties.parameters.DeleteEnabled | Should -BeExactly 'false'
+  }
+
+  It 'rejects a new association when the exact resource also omits the pins' {
+    $fixture.nullListedPins = $true
+    $fixture.nullExactPins = $true
+    $null = Approve-OfflinePreview $fixture
+    { Invoke-OfflinePost } | Should -Throw '*Automation link parameters are unknown*'
+    @($fixture.writes | Where-Object { $_ -eq 'link' }).Count | Should -Be 1
+  }
+
+  It 'rejects an association disagreement even when only the exact resource supplies parameters' {
+    $fixture.nullListedPins = $true
+    $fixture.listedWorker = 'unexpected-worker'
+    $null = Approve-OfflinePreview $fixture
+    { Invoke-OfflinePost } | Should -Throw '*Automation link listing and exact read disagree*'
   }
 
   It 'rejects an unverified live subscription before any directory read in either hook: <Case>' -TestCases @(

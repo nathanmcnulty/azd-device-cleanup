@@ -300,11 +300,15 @@ function Get-DeviceCleanupScheduleLink {
       -not (Test-DeviceCleanupObjectId $links[0].id.Substring($root.Length + 1))) {
     throw "Unexpected or competing Automation links. $DeviceCleanupMigration"
   }
-  $listed = ConvertTo-DeviceCleanupScheduleLink $links[0]
+  $listed = $links[0]
+  # Azure can omit pins from the list response. The exact read must still
+  # supply them, and any pins returned by both endpoints must agree.
+  $associationOnly = $null -eq $listed.properties['parameters']
+  if (-not $associationOnly) { $listed = ConvertTo-DeviceCleanupScheduleLink $listed }
   $exact = ConvertTo-DeviceCleanupScheduleLink (Get-DeviceCleanupArmResource $listed.id '2024-10-23')
   if (-not [string]::Equals(
-      (Get-DeviceCleanupLinkSnapshot $listed | ConvertTo-Json -Depth 12 -Compress),
-      (Get-DeviceCleanupLinkSnapshot $exact | ConvertTo-Json -Depth 12 -Compress), [StringComparison]::Ordinal)) {
+      (Get-DeviceCleanupLinkSnapshot $listed -AssociationOnly:$associationOnly | ConvertTo-Json -Depth 12 -Compress),
+      (Get-DeviceCleanupLinkSnapshot $exact -AssociationOnly:$associationOnly | ConvertTo-Json -Depth 12 -Compress), [StringComparison]::Ordinal)) {
     throw "Automation link listing and exact read disagree. $DeviceCleanupMigration"
   }
   return $exact
@@ -1024,11 +1028,15 @@ function Get-DeviceCleanupReview {
 }
 
 function Get-DeviceCleanupLinkSnapshot {
-  param($Link)
+  param($Link, [switch] $AssociationOnly)
   if (-not $Link) { return }
-  $pins = [ordered]@{}
-  foreach ($key in ($Link.properties.parameters.Keys | Sort-Object)) { $pins[$key.ToLowerInvariant()] = $Link.properties.parameters[$key] }
-  return [ordered]@{ id = $Link.id; runbook = $Link.properties.runbook.name; schedule = $Link.properties.schedule.name; runOn = $Link.properties['runOn']; pins = $pins }
+  $snapshot = [ordered]@{ id = $Link.id; runbook = $Link.properties.runbook.name; schedule = $Link.properties.schedule.name; runOn = $Link.properties['runOn'] }
+  if (-not $AssociationOnly) {
+    $pins = [ordered]@{}
+    foreach ($key in ($Link.properties.parameters.Keys | Sort-Object)) { $pins[$key.ToLowerInvariant()] = $Link.properties.parameters[$key] }
+    $snapshot.pins = $pins
+  }
+  return $snapshot
 }
 
 function Get-DeviceCleanupNewLinkId {

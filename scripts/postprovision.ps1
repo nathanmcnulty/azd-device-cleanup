@@ -234,7 +234,7 @@ function Ensure-DeviceCleanupVaultRole {
 }
 
 function Invoke-DeviceCleanupAutomationWrite {
-  param($Path, $Method, $Body, $ContentType = 'application/json')
+  param($Path, $Method, $Body, $ContentType = 'application/json', [scriptblock] $VerifyRunbook)
 
   $headers = @{ Authorization = "Bearer $(Get-ArmAccessToken)" }
   $request = @{
@@ -250,6 +250,15 @@ function Invoke-DeviceCleanupAutomationWrite {
   try {
     $response = Invoke-WebRequest @request
     if ($response.StatusCode -ne 202) { return }
+    if ($VerifyRunbook) {
+      # A 202 can arrive without a usable operation URL. Check the exact
+      # runbook and content through the same reads used for final verification.
+      for ($attempt = 0; $attempt -lt 30; $attempt++) {
+        if (& $VerifyRunbook) { return }
+        Start-Sleep -Seconds 5
+      }
+      throw 'Automation runbook readback did not confirm the requested update.'
+    }
     $location = [uri] @($response.Headers.Location)[0]
     if ($location.GetLeftPart([System.UriPartial]::Authority) -ne 'https://management.azure.com' -or
         -not $location.AbsolutePath.StartsWith("$Path/operationResults/", [StringComparison]::OrdinalIgnoreCase)) {
@@ -266,6 +275,13 @@ function Invoke-DeviceCleanupAutomationWrite {
     # Suppress request/response details, which can contain rendered runbook content.
     throw "Automation could not confirm the requested operation at '$Path'. $DeviceCleanupMigration"
   }
+}
+
+function Test-DeviceCleanupRunbookContent {
+  param($Path, [string] $Expected)
+
+  $actual = Get-DeviceCleanupRunbookContent $context $Path -AllowMissing
+  return [string]::Equals($actual, $Expected.Replace("`r`n", "`n"), [StringComparison]::Ordinal)
 }
 
 function Assert-DeviceCleanupRunbookContent {
@@ -443,12 +459,17 @@ if ($review.published) {
 if (-not [string]::Equals($content, $review.published, [StringComparison]::Ordinal) -or $review.draft) {
   Assert-DeviceCleanupRunbookDraftState $inventory $review
   if (-not [string]::Equals($content, $review.draft, [StringComparison]::Ordinal)) {
-    Invoke-DeviceCleanupAutomationWrite -Path "$($target.runbookId)/draft/content" -Method PUT -Body $content -ContentType 'text/plain; charset=utf-8'
+    Invoke-DeviceCleanupAutomationWrite -Path "$($target.runbookId)/draft/content" -Method PUT -Body $content -ContentType 'text/plain; charset=utf-8' -VerifyRunbook {
+      Test-DeviceCleanupRunbookContent "$($target.runbookId)/draft/content" $content
+    }
   }
   Assert-DeviceCleanupLinkAndCadence $inventory $cadence
   if ($review.published) { Assert-DeviceCleanupRunbookContent "$($target.runbookId)/content" $review.published }
   Assert-DeviceCleanupRunbookContent "$($target.runbookId)/draft/content" $content
-  Invoke-DeviceCleanupAutomationWrite -Path "$($target.runbookId)/publish" -Method POST
+  Invoke-DeviceCleanupAutomationWrite -Path "$($target.runbookId)/publish" -Method POST -VerifyRunbook {
+    $published = Get-DeviceCleanupArmResource $target.runbookId '2024-10-23'
+    $published.properties.state -ceq 'Published' -and (Test-DeviceCleanupRunbookContent "$($target.runbookId)/content" $content)
+  }
 }
 $runbook = Get-DeviceCleanupArmResource $target.runbookId '2024-10-23'
 if ($runbook.properties.state -ne 'Published') { throw "Could not verify runbook publication. $DeviceCleanupMigration" }
