@@ -17,7 +17,7 @@
       "scope": "tenant",
       "rationale": "Read Entra device identity, state, extension attributes, and heartbeat metadata.",
       "evidenceState": "code",
-      "evidence": [{"path": "scripts/postprovision.ps1", "sha256": "6c2080d96cf46a79ef71d739d67821df065b3e885d86a59d6151bdb9cb940f9c"}]
+      "evidence": [{"path": "scripts/postprovision.ps1", "sha256": "de67cba98421c44e684479cfb8108de757a9c776d836f72fb8af471f994204ac"}]
     },
     {
       "resource": "https://graph.microsoft.com",
@@ -43,7 +43,7 @@
       "scope": "tenant",
       "rationale": "Resolve the configured exclusion group used by cleanup safety checks.",
       "evidenceState": "code",
-      "evidence": [{"path": "scripts/postprovision.ps1", "sha256": "6c2080d96cf46a79ef71d739d67821df065b3e885d86a59d6151bdb9cb940f9c"}]
+      "evidence": [{"path": "scripts/postprovision.ps1", "sha256": "de67cba98421c44e684479cfb8108de757a9c776d836f72fb8af471f994204ac"}]
     },
     {
       "resource": "https://graph.microsoft.com",
@@ -91,11 +91,11 @@
       "principal": "automation-account-system-assigned-managed-identity",
       "phase": "runtime",
       "feature": "intune-device-read",
-      "defaultEnabled": true,
+      "defaultEnabled": false,
       "scope": "tenant",
-      "rationale": "Read Intune heartbeat data by default and, when explicitly enabled, the bounded managed-device primary-user relationship.",
+      "rationale": "Read Intune heartbeat data when its extension-attribute slot is enabled and the managed-device primary-user relationship when that collection is explicitly enabled.",
       "evidenceState": "code",
-      "evidence": [{"path": "scripts/postprovision.ps1", "sha256": "6c2080d96cf46a79ef71d739d67821df065b3e885d86a59d6151bdb9cb940f9c"}]
+      "evidence": [{"path": "scripts/postprovision.ps1", "sha256": "de67cba98421c44e684479cfb8108de757a9c776d836f72fb8af471f994204ac"}]
     },
     {
       "resource": "https://graph.microsoft.com",
@@ -108,7 +108,7 @@
       "scope": "tenant",
       "rationale": "Run the optional advanced-hunting heartbeat query when the default-enabled feature is configured.",
       "evidenceState": "code",
-      "evidence": [{"path": "scripts/postprovision.ps1", "sha256": "6c2080d96cf46a79ef71d739d67821df065b3e885d86a59d6151bdb9cb940f9c"}]
+      "evidence": [{"path": "scripts/postprovision.ps1", "sha256": "de67cba98421c44e684479cfb8108de757a9c776d836f72fb8af471f994204ac"}]
     },
     {
       "resource": "https://api.securitycenter.microsoft.com",
@@ -117,11 +117,11 @@
       "principal": "automation-account-system-assigned-managed-identity",
       "phase": "runtime",
       "feature": "defender-heartbeat",
-      "defaultEnabled": true,
+      "defaultEnabled": false,
       "scope": "tenant",
       "rationale": "Read Defender machine heartbeat data when its extension-attribute slot is enabled.",
       "evidenceState": "code",
-      "evidence": [{"path": "scripts/postprovision.ps1", "sha256": "6c2080d96cf46a79ef71d739d67821df065b3e885d86a59d6151bdb9cb940f9c"}]
+      "evidence": [{"path": "scripts/postprovision.ps1", "sha256": "de67cba98421c44e684479cfb8108de757a9c776d836f72fb8af471f994204ac"}]
     },
     {
       "resource": "https://vault.azure.net",
@@ -134,7 +134,7 @@
       "scope": "solution-archive-key-vault",
       "rationale": "Create versioned recovery archives and their version-bound metadata indexes.",
       "evidenceState": "code",
-      "evidence": [{"path": "infra/resources.bicep", "sha256": "353c9b57cbfe8e3d8e90b3ff0e600c560c768b4d0ae1ad636a60b023dd8bd355"}]
+      "evidence": [{"path": "scripts/postprovision.ps1", "sha256": "de67cba98421c44e684479cfb8108de757a9c776d836f72fb8af471f994204ac"}]
     },
     {
       "resource": "https://vault.azure.net",
@@ -147,7 +147,7 @@
       "scope": "solution-archive-key-vault",
       "rationale": "Allow only members of the configured assigned recovery group to perform explicit archive recovery reads.",
       "evidenceState": "code",
-      "evidence": [{"path": "scripts/postprovision.ps1", "sha256": "6c2080d96cf46a79ef71d739d67821df065b3e885d86a59d6151bdb9cb940f9c"}]
+      "evidence": [{"path": "scripts/postprovision.ps1", "sha256": "de67cba98421c44e684479cfb8108de757a9c776d836f72fb8af471f994204ac"}]
     }
   ],
   "gaps": [

@@ -64,12 +64,12 @@ Describe 'Compiled notification workflow contract' {
         $definition.actions.Validate_envelope.else.actions.PSObject.Properties.Name |
             Should -Not -Contain 'Record_route_diagnostics'
     }
-    It 'disables added routes by default and removes the whole workflow when notifications are disabled' {
+    It 'defaults added routes off and creates the workflow only when enabled and absent' {
         $template.parameters.logicAppTeamsWebhookUrl.type | Should -Be 'secureString'
         $template.parameters.logicAppEmailWebhookUrl.type | Should -Be 'secureString'
         $template.parameters.logicAppTeamsWebhookUrl.defaultValue | Should -Be ''
         $template.parameters.logicAppEmailWebhookUrl.defaultValue | Should -Be ''
-        $workflow[0].condition | Should -Be "[parameters('logicAppNotificationsEnabled')]"
+        $workflow[0].condition | Should -BeExactly "[and(parameters('logicAppNotificationsEnabled'), not(contains(parameters('existingAssets'), 'w')))]"
         $routingActions.Forward_to_teams.expression | Should -Be "@not(empty(parameters('teamsWebhookUrl')))"
         $routingActions.Forward_to_email.expression | Should -Be "@not(empty(parameters('emailWebhookUrl')))"
     }

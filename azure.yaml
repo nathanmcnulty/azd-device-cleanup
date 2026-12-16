@@ -7,6 +7,13 @@ infra:
   provider: bicep
   path: infra
 hooks:
+  preprovision:
+    windows:
+      shell: pwsh
+      run: ./scripts/preprovision.ps1
+    posix:
+      shell: sh
+      run: sh ./scripts/postprovision.sh preprovision
   postprovision:
     windows:
       shell: pwsh
