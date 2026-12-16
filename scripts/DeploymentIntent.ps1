@@ -211,6 +211,17 @@ function Get-DeviceCleanupContext {
       ($env:AZURE_TENANT_ID -and -not (Test-DeviceCleanupString $env:AZURE_TENANT_ID $account.tenantId OrdinalIgnoreCase))) {
     throw 'Set AZURE_SUBSCRIPTION_ID to the reviewed subscription and verify the azd and Azure CLI account, tenant and public cloud.'
   }
+  $subscription = Invoke-DeviceCleanupAzureRead @(
+    'rest', '--method', 'get', '--url', "https://management.azure.com/subscriptions/$($account.id)?api-version=2022-12-01",
+    '--subscription', $account.id
+  )
+  if ($subscription -isnot [System.Collections.IDictionary] -or
+      -not (Test-DeviceCleanupGuidMatch $subscription.subscriptionId $account.id) -or
+      -not (Test-DeviceCleanupGuidMatch $subscription.tenantId $account.tenantId) -or
+      -not (Test-DeviceCleanupString $subscription.state 'Enabled')) {
+    throw 'The live ARM subscription must match the reviewed subscription and tenant and be Enabled.'
+  }
+
   $principal = switch ($account.user.type) {
     'user' { Invoke-DeviceCleanupAzureRead @('ad', 'signed-in-user', 'show', '--query', '{id:id}') }
     'servicePrincipal' { Invoke-DeviceCleanupAzureRead @('ad', 'sp', 'show', '--id', $account.user.name, '--query', '{id:id,appId:appId}') }

@@ -40,7 +40,10 @@ Describe 'Offline preprovision and postprovision hooks' {
           } else { ,@() }
         }
         'deployment sub' { $fixture.arm }
-        'ad signed-in-user' { @{ id = $adminId } }
+        'ad signed-in-user' {
+          $fixture.directoryPrincipalReads++
+          @{ id = $adminId }
+        }
         'ad sp' {
           if ($arguments -contains $managedId) { @{ id = $managedId; type = 'ManagedIdentity' } }
           else {
@@ -71,7 +74,20 @@ Describe 'Offline preprovision and postprovision hooks' {
         'rest --method' {
           $method = $arguments[2]
           $url = $arguments[4]
-          if ($url -like '*listCallbackUrl*') {
+          if ($url -ceq "https://management.azure.com/subscriptions/$($env:AZURE_SUBSCRIPTION_ID)?api-version=2022-12-01") {
+            if ($method -cne 'get' -or $arguments.IndexOf('--subscription') -lt 0 -or
+                $arguments[$arguments.IndexOf('--subscription') + 1] -cne $env:AZURE_SUBSCRIPTION_ID) {
+              throw 'Unexpected ARM subscription read scope.'
+            }
+            $fixture.armSubscriptionReads++
+            if ($fixture.armSubscriptionReadFails) { $global:LASTEXITCODE = 1 }
+            $subscription = $fixture.armSubscription.Clone()
+            if ($fixture.disableAfterSubscriptionReads -and $fixture.armSubscriptionReads -gt $fixture.disableAfterSubscriptionReads) {
+              $subscription.state = 'Disabled'
+            }
+            $subscription
+          }
+          elseif ($url -like '*listCallbackUrl*') {
             if ($method -ne 'post' -or $url -ne "https://management.azure.com$($target.workflowId)/triggers/manual/listCallbackUrl?api-version=2019-05-01") {
               throw 'Unexpected callback target.'
             }
@@ -152,6 +168,8 @@ Describe 'Offline preprovision and postprovision hooks' {
     $global:DeviceCleanupOfflineHookFixture = @{
       callback = 'https://reviewed.example.test/trigger?sig=offline-reviewed-signature'
       writes = [Collections.Generic.List[string]]::new(); lock = $false; linkReads = 0; resources = @{}
+      directoryPrincipalReads = 0; armSubscriptionReads = 0
+      armSubscription = @{ subscriptionId = $env:AZURE_SUBSCRIPTION_ID; tenantId = $env:AZURE_TENANT_ID; state = 'Enabled' }
       groups = @{}; vaultRoles = @{}; assignments = [Collections.Generic.List[object]]::new(); servicePrincipals = @{}
     }
     $fixture = $global:DeviceCleanupOfflineHookFixture
@@ -316,6 +334,38 @@ Describe 'Offline preprovision and postprovision hooks' {
     $fixture.writes[-1] | Should -Be 'link'
     $fixture.writes | Should -Contain 'lock'
     $fixture.writes | Should -Contain 'publish'
+  }
+
+  It 'rejects an unverified live subscription before any directory read in either hook: <Case>' -TestCases @(
+    @{ Case = 'disabled'; Key = 'state'; Value = 'Disabled'; ErrorPattern = '*ARM subscription*Enabled*' }
+    @{ Case = 'incorrect state casing'; Key = 'state'; Value = 'enabled'; ErrorPattern = '*ARM subscription*Enabled*' }
+    @{ Case = 'missing state'; Key = 'state'; Value = $null; ErrorPattern = '*ARM subscription*Enabled*' }
+    @{ Case = 'different subscription'; Key = 'subscriptionId'; Value = 'e0000000-0000-0000-0000-000000000005'; ErrorPattern = '*ARM subscription*Enabled*' }
+    @{ Case = 'different tenant'; Key = 'tenantId'; Value = 'e0000000-0000-0000-0000-000000000005'; ErrorPattern = '*ARM subscription*Enabled*' }
+    @{ Case = 'CLI read failure'; Key = ''; Value = $null; ErrorPattern = '*Azure read failed*' }
+  ) {
+    param($Case, $Key, $Value, $ErrorPattern)
+
+    Approve-OfflinePreview $fixture | Out-Null
+    if ($Key) { $fixture.armSubscription[$Key] = $Value }
+    else { $fixture.armSubscriptionReadFails = $true }
+
+    $principalReads = $fixture.directoryPrincipalReads
+    $subscriptionReads = $fixture.armSubscriptionReads
+    { & (Join-Path $repo 'scripts/preprovision.ps1') } | Should -Throw $ErrorPattern
+    { Invoke-OfflinePost } | Should -Throw $ErrorPattern
+    $fixture.directoryPrincipalReads | Should -Be $principalReads
+    $fixture.armSubscriptionReads | Should -Be ($subscriptionReads + 2)
+    $fixture.writes.Count | Should -Be 0
+  }
+
+  It 'rechecks the live subscription after directory discovery and before postprovision writes' {
+    Approve-OfflinePreview $fixture | Out-Null
+    $fixture.disableAfterSubscriptionReads = $fixture.armSubscriptionReads + 1
+
+    { Invoke-OfflinePost } | Should -Throw '*ARM subscription*Enabled*'
+    $fixture.armSubscriptionReads | Should -Be ($fixture.disableAfterSubscriptionReads + 1)
+    $fixture.writes.Count | Should -Be 0
   }
 
   It 'fails a fresh typed active request and an unbound write request in the entry script' {
