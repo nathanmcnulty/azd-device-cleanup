@@ -914,4 +914,13 @@ Describe 'Offline preprovision and postprovision hooks' {
     { Invoke-OfflinePost } | Should -Throw '*exactly the new schedule link*'
     @($fixture.writes | Where-Object { $_ -eq 'link' }).Count | Should -Be 1
   }
+  It 'declares PowerShell 7.6 before either hook or shared intent code runs' {
+    foreach ($name in @('preprovision.ps1', 'postprovision.ps1', 'DeploymentIntent.ps1')) {
+      $hookPath = Join-Path $repo "scripts/$name"
+      $parseErrors = $null
+      $ast = [System.Management.Automation.Language.Parser]::ParseFile($hookPath, [ref]$null, [ref]$parseErrors)
+      $parseErrors | Should -BeNullOrEmpty
+      $ast.ScriptRequirements.RequiredPSVersion | Should -Be ([version]'7.6') -Because $name
+    }
+  }
 }

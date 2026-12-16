@@ -1,3 +1,4 @@
+#Requires -Version 7.6
 $DeviceCleanupSettings = [ordered]@{
   disableEnabled = 'DEVICE_DISABLE_ENABLED'
   deleteEnabled = 'DEVICE_DELETE_ENABLED'

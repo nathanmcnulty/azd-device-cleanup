@@ -1,3 +1,4 @@
+#Requires -Version 7.6
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'PermissionRequirements.ps1')
 . (Join-Path $PSScriptRoot 'DeploymentIntent.ps1')
