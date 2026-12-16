@@ -20,7 +20,9 @@ The default deployment wires these settings into the published runbook:
 | `cleanupScheduleStartTime` | computed | Defaults to 15 minutes after deployment unless overridden |
 | `logicAppNotificationsEnabled` | `true` | Deploy the Logic App workflow and let the runbook send summary events to it |
 | `logicAppNotificationWorkflowName` | computed | Optional Logic App workflow name override |
-| `logicAppNotificationWebhookUrl` | empty | Optional secure downstream webhook URL, such as a Teams workflow trigger URL |
+| `logicAppNotificationWebhookUrl` | empty | Optional secure HTTPS receiver for the version 1.0 notification envelope |
+| `logicAppTeamsWebhookUrl` | empty | Optional secure HTTPS Teams Workflow receiver for an Adaptive Card message |
+| `logicAppEmailWebhookUrl` | empty | Optional secure HTTPS email workflow receiver; receiver owner chooses recipients/credentials |
 | `logicAppNotifyOnSuccess` | `true` | Send notifications for successful runs |
 | `logicAppNotifyOnFailure` | `true` | Send notifications for failed runs |
 | `logicAppNotifyOnNoAction` | `false` | Send notifications when no disable/delete candidates are found |
@@ -126,7 +128,7 @@ Both hook wrappers emit the same schema-versioned `DEVICE_CLEANUP_PREVIEW` and w
 
 ## Notification destination
 
-The Logic App records run history without an external connector. Provisioning through the reviewed hooks uses this configuration. Configure optional downstream forwarding through a separately approved secret-handling process against the verified workflow. Do not commit a real webhook URL to `infra/main.parameters.json`.
+The Logic App records run history without an external connector. Configure only selected secure HTTPS routes through an approved secret-handling deployment process. Do not commit real URLs to `infra/main.parameters.json`. See [notification formats and receiver migration](notifications.md) for the bounded envelope, independent optional Teams/email routes and delivery proof limits. Leave destination parameters empty in the reviewed hooks. A new or existing destination is configured separately on the verified workflow. The hooks preserve an existing Logic App workflow and its configured routes. The preview’s downstream forwarding flag describes the generic envelope route. Verify Teams and email destination configuration separately.
 
 ## Automation
 

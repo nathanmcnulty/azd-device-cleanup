@@ -52,17 +52,6 @@ jobs:
             $errors += @($fileErrors)
           }
           if ($errors.Count) { throw ($errors | Out-String) }
-      - name: Test device action safety
-        run: |
-          Install-Module Pester -RequiredVersion 6.2.0 -Scope CurrentUser -Force -SkipPublisherCheck
-          Import-Module Pester -RequiredVersion 6.2.0 -Force
-          $result = Invoke-Pester -Path ./tests -PassThru
-          if ($null -eq $result -or $result.Result -ne 'Passed' -or $result.PassedCount -le 0 -or
-              $result.PassedCount -ne $result.TotalCount -or $result.FailedCount -ne 0 -or
-              $result.FailedBlocksCount -ne 0 -or $result.FailedContainersCount -ne 0 -or
-              $result.SkippedCount -ne 0 -or $result.InconclusiveCount -ne 0 -or $result.NotRunCount -ne 0) {
-            throw 'Every registered device safety test must pass without omissions.'
-          }
       - name: Validate JSON
         run: |
           Get-ChildItem -Path . -Recurse -File -Filter *.json | ForEach-Object {
@@ -85,6 +74,17 @@ jobs:
             printf '%s\n' 'Regenerate infra/main.json from infra/main.bicep with Bicep v0.46.1.' >&2
             exit 1
           fi
+      - name: Test device action safety
+        run: |
+          Install-Module Pester -RequiredVersion 6.2.0 -Scope CurrentUser -Force -SkipPublisherCheck
+          Import-Module Pester -RequiredVersion 6.2.0 -Force
+          $result = Invoke-Pester -Path ./tests -PassThru
+          if ($null -eq $result -or $result.Result -ne 'Passed' -or $result.PassedCount -le 0 -or
+              $result.PassedCount -ne $result.TotalCount -or $result.FailedCount -ne 0 -or
+              $result.FailedBlocksCount -ne 0 -or $result.FailedContainersCount -ne 0 -or
+              $result.SkippedCount -ne 0 -or $result.InconclusiveCount -ne 0 -or $result.NotRunCount -ne 0) {
+            throw 'Every registered device safety test must pass without omissions.'
+          }
 
   windows-preview:
     runs-on: windows-2025

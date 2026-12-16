@@ -696,6 +696,7 @@ function New-DeviceCleanupInertRunbookContent {
     NotifyOnFailure = ConvertTo-DeviceCleanupArgument $Values.logicAppNotifyOnFailure
     NotifyOnNoAction = ConvertTo-DeviceCleanupArgument $Values.logicAppNotifyOnNoAction
     EnvironmentName = $Target.environment
+    TenantId = $Context.tenantId
     SubscriptionId = $Context.subscriptionId
     ResourceGroupName = $Target.resourceGroup
     AutomationAccountName = $Target.automationAccount
@@ -816,6 +817,7 @@ function Assert-DeviceCleanupJobArguments {
       -not (Test-DeviceCleanupObjectId $Arguments.ExcludedDeviceGroupId) -or
       -not (Test-DeviceCleanupString $Arguments.KeyVaultName $Target.vault OrdinalIgnoreCase) -or
       -not (Test-DeviceCleanupString $Arguments.EnvironmentName $Target.environment OrdinalIgnoreCase) -or
+      -not (Test-DeviceCleanupGuidMatch $Arguments.TenantId $Context.tenantId) -or
       -not (Test-DeviceCleanupString $Arguments.SubscriptionId $Context.subscriptionId OrdinalIgnoreCase) -or
       -not (Test-DeviceCleanupString $Arguments.ResourceGroupName $Target.resourceGroup OrdinalIgnoreCase) -or
       -not (Test-DeviceCleanupString $Arguments.AutomationAccountName $Target.automationAccount OrdinalIgnoreCase) -or

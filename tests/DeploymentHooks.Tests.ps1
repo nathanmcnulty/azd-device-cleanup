@@ -341,6 +341,7 @@ Describe 'Offline preprovision and postprovision hooks' {
     Invoke-OfflinePost | Should -Match 'Verified schedule link'
     $defaults = Get-DeviceCleanupLiteralDefaults $fixture.content
     $defaults.NotificationsEnabled | Should -BeExactly 'true'
+    $defaults.TenantId | Should -BeExactly $env:AZURE_TENANT_ID
     $defaults.NotifyOnSuccess | Should -BeExactly 'true'
     $defaults.NotifyOnFailure | Should -BeExactly 'true'
     $defaults.NotifyOnNoAction | Should -BeExactly 'false'
@@ -661,6 +662,30 @@ Describe 'Offline preprovision and postprovision hooks' {
     ($hookOutput | Out-String) | Should -Not -Match 'https://(reviewed|other)\.example\.test|offline-(reviewed|other)-signature'
     $fixture.writes.Count | Should -Be 0
     $fixture.content.Contains($otherCallback) | Should -BeTrue
+  }
+
+  It 'rejects a notification tenant mismatch in the <Target> before writing' -ForEach @(
+    @{ Target = 'published default' }
+    @{ Target = 'schedule pin' }
+  ) {
+    $null = Approve-OfflinePreview $fixture
+    $null = Invoke-OfflinePost
+    $null = Approve-OfflinePreview $fixture
+    $otherTenant = [guid]::NewGuid().ToString()
+    if ($Target -eq 'published default') {
+      $fixture.content = $fixture.content.Replace($env:AZURE_TENANT_ID, $otherTenant)
+    } else {
+      $fixture.link.properties.parameters.TenantId = $otherTenant
+    }
+    $fixture.writes.Clear()
+    $parameterFiles = Read-DeviceCleanupParameters
+    $requested = Resolve-DeviceCleanupParameters $parameterFiles.definitions $parameterFiles.configured ([Environment]::GetEnvironmentVariables())
+    $selected = Get-DeviceCleanupContext
+    $inventory = Get-DeviceCleanupInventory $selected $requested.values
+    { Get-DeviceCleanupReview $selected $requested $inventory } | Should -Throw '*unsafe limits, exclusions, or target settings*'
+    { & (Join-Path $repo 'scripts/preprovision.ps1') } | Should -Throw '*unsafe limits, exclusions, or target settings*'
+    { Invoke-OfflinePost } | Should -Throw '*unsafe limits, exclusions, or target settings*'
+    $fixture.writes.Count | Should -Be 0
   }
 
   It 'rejects malformed linked forwarding evidence before emitting a preview or writing (<Case>)' -ForEach @(

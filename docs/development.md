@@ -16,16 +16,6 @@ Get-ChildItem . -Recurse -File | Where-Object Extension -In '.ps1', '.psm1', '.p
 }
 if ($errors.Count) { throw ($errors | Format-List | Out-String) }
 
-Install-Module Pester -RequiredVersion 6.2.0 -Scope CurrentUser -Force
-Import-Module Pester -RequiredVersion 6.2.0 -Force
-$result = Invoke-Pester -Path ./tests -PassThru
-if ($null -eq $result -or $result.Result -ne 'Passed' -or $result.PassedCount -le 0 -or
-    $result.PassedCount -ne $result.TotalCount -or $result.FailedCount -ne 0 -or
-    $result.FailedBlocksCount -ne 0 -or $result.FailedContainersCount -ne 0 -or
-    $result.SkippedCount -ne 0 -or $result.InconclusiveCount -ne 0 -or $result.NotRunCount -ne 0) {
-  throw 'Every registered device safety test must pass without omissions.'
-}
-
 az bicep install --version v0.46.1
 if ($LASTEXITCODE -ne 0) { throw 'Bicep installation failed.' }
 $bicepVersion = az bicep version
@@ -35,6 +25,16 @@ if ($LASTEXITCODE -ne 0 -or $bicepVersion -notmatch '^Bicep CLI version 0\.46\.1
 az bicep build --file .\infra\main.bicep --no-restore
 if ($LASTEXITCODE -ne 0) { throw 'Bicep compilation failed.' }
 git diff --exit-code -- .\infra\main.json
+
+Install-Module Pester -RequiredVersion 6.2.0 -Scope CurrentUser -Force
+Import-Module Pester -RequiredVersion 6.2.0 -Force
+$result = Invoke-Pester -Path ./tests -PassThru
+if ($null -eq $result -or $result.Result -ne 'Passed' -or $result.PassedCount -le 0 -or
+    $result.PassedCount -ne $result.TotalCount -or $result.FailedCount -ne 0 -or
+    $result.FailedBlocksCount -ne 0 -or $result.FailedContainersCount -ne 0 -or
+    $result.SkippedCount -ne 0 -or $result.InconclusiveCount -ne 0 -or $result.NotRunCount -ne 0) {
+  throw 'Every registered device safety test must pass without omissions.'
+}
 ```
 
 Also parse `infra/main.parameters.json`, validate every relative Markdown link, scan for credentials and device-code authentication, and confirm the checkout remains clean. The generated `infra/main.json` is tracked and must be committed only when it exactly matches `infra/main.bicep`.
