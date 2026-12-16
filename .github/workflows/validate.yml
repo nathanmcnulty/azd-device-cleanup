@@ -85,3 +85,45 @@ jobs:
             printf '%s\n' 'Regenerate infra/main.json from infra/main.bicep with Bicep v0.46.1.' >&2
             exit 1
           fi
+
+  windows-preview:
+    runs-on: windows-2025
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pinned PowerShell and Azure Developer CLI
+        shell: pwsh
+        run: |
+          $downloads = @(
+            @{
+              Name = 'powershell'
+              Url = 'https://github.com/PowerShell/PowerShell/releases/download/v7.6.6/PowerShell-7.6.6-win-x64.zip'
+              Hash = '02fe458be20493fbdf43f61ea20610b811ee6c738ab1676c61b9cfcd1a33c860'
+            }
+            @{
+              Name = 'azd'
+              Url = 'https://github.com/Azure/azure-dev/releases/download/azure-dev-cli_1.40.0/azd-windows-amd64.zip'
+              Hash = '5f1d61615706b2d37d65d51d0e9cacba4a9d72604d36f10eb3e2e8a134bb70eb'
+            }
+          )
+          foreach ($download in $downloads) {
+            $archive = Join-Path $env:RUNNER_TEMP "$($download.Name).zip"
+            Invoke-WebRequest -Uri $download.Url -OutFile $archive -TimeoutSec 90
+            if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ine $download.Hash) {
+              throw "Checksum mismatch for $($download.Name)."
+            }
+            Expand-Archive -LiteralPath $archive -DestinationPath (Join-Path $env:RUNNER_TEMP $download.Name)
+          }
+          Join-Path $env:RUNNER_TEMP 'powershell' | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Run the Windows azd preprovision preview fixture
+        shell: pwsh
+        run: |
+          if ($PSVersionTable.PSVersion -ne [version]'7.6.6' -or -not [Environment]::Is64BitProcess) {
+            throw "Expected 64-bit PowerShell 7.6.6; observed $($PSVersionTable.PSVersion)."
+          }
+          $azd = @(Get-ChildItem -LiteralPath (Join-Path $env:RUNNER_TEMP 'azd') -Recurse -File -Filter 'azd*.exe')
+          if ($azd.Count -ne 1) { throw 'Expected one Azure Developer CLI executable in the verified archive.' }
+          ./tests/Invoke-AzdPreviewFixture.ps1 -AzdPath $azd[0].FullName
