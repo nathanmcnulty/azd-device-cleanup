@@ -17,7 +17,7 @@
       "scope": "tenant",
       "rationale": "Read Entra device identity, state, extension attributes, and heartbeat metadata.",
       "evidenceState": "code",
-      "evidence": [{"path": "scripts/postprovision.ps1", "sha256": "7534d69954b7508e15220566adeb48907589304d816fe64345c78ee7ce0c0272"}]
+      "evidence": [{"path": "scripts/postprovision.ps1", "sha256": "4d529d9b03e56f546f60c6278601d11fe97e610d7ef18cb33531349e8e4b66af"}]
     },
     {
       "resource": "https://graph.microsoft.com",
@@ -30,7 +30,7 @@
       "scope": "tenant",
       "rationale": "Write derived extension attributes, disable stale devices, and delete only explicitly enabled eligible devices after archive and index success.",
       "evidenceState": "code",
-      "evidence": [{"path": "runbooks/DeviceCleanup.ps1", "sha256": "3e346a614ff0a862bd38fc8be8ad9421f121506adeb0cfb719c5326d7900add2"}]
+      "evidence": [{"path": "runbooks/DeviceCleanup.ps1", "sha256": "80f6d609c750fe294d8a5297231e20dc70d9adf51c56ec26eb1a8919efde7426"}]
     },
     {
       "resource": "https://graph.microsoft.com",
@@ -43,7 +43,7 @@
       "scope": "tenant",
       "rationale": "Resolve the configured exclusion group used by cleanup safety checks.",
       "evidenceState": "code",
-      "evidence": [{"path": "scripts/postprovision.ps1", "sha256": "7534d69954b7508e15220566adeb48907589304d816fe64345c78ee7ce0c0272"}]
+      "evidence": [{"path": "scripts/postprovision.ps1", "sha256": "4d529d9b03e56f546f60c6278601d11fe97e610d7ef18cb33531349e8e4b66af"}]
     },
     {
       "resource": "https://graph.microsoft.com",
@@ -56,7 +56,7 @@
       "scope": "configured-exclusion-group",
       "rationale": "Read direct device membership of the configured exclusion group.",
       "evidenceState": "code",
-      "evidence": [{"path": "runbooks/DeviceCleanup.ps1", "sha256": "3e346a614ff0a862bd38fc8be8ad9421f121506adeb0cfb719c5326d7900add2"}]
+      "evidence": [{"path": "runbooks/DeviceCleanup.ps1", "sha256": "80f6d609c750fe294d8a5297231e20dc70d9adf51c56ec26eb1a8919efde7426"}]
     },
     {
       "resource": "https://graph.microsoft.com",
@@ -69,7 +69,7 @@
       "scope": "tenant",
       "rationale": "Read Windows LAPS credentials for an archive-producing delete candidate.",
       "evidenceState": "code",
-      "evidence": [{"path": "runbooks/DeviceCleanup.ps1", "sha256": "3e346a614ff0a862bd38fc8be8ad9421f121506adeb0cfb719c5326d7900add2"}]
+      "evidence": [{"path": "runbooks/DeviceCleanup.ps1", "sha256": "80f6d609c750fe294d8a5297231e20dc70d9adf51c56ec26eb1a8919efde7426"}]
     },
     {
       "resource": "https://graph.microsoft.com",
@@ -82,7 +82,7 @@
       "scope": "tenant",
       "rationale": "Read BitLocker recovery material for an archive-producing delete candidate.",
       "evidenceState": "code",
-      "evidence": [{"path": "runbooks/DeviceCleanup.ps1", "sha256": "3e346a614ff0a862bd38fc8be8ad9421f121506adeb0cfb719c5326d7900add2"}]
+      "evidence": [{"path": "runbooks/DeviceCleanup.ps1", "sha256": "80f6d609c750fe294d8a5297231e20dc70d9adf51c56ec26eb1a8919efde7426"}]
     },
     {
       "resource": "https://graph.microsoft.com",
@@ -95,7 +95,7 @@
       "scope": "tenant",
       "rationale": "Read Intune heartbeat data by default and, when explicitly enabled, the bounded managed-device primary-user relationship.",
       "evidenceState": "code",
-      "evidence": [{"path": "scripts/postprovision.ps1", "sha256": "7534d69954b7508e15220566adeb48907589304d816fe64345c78ee7ce0c0272"}]
+      "evidence": [{"path": "scripts/postprovision.ps1", "sha256": "4d529d9b03e56f546f60c6278601d11fe97e610d7ef18cb33531349e8e4b66af"}]
     },
     {
       "resource": "https://graph.microsoft.com",
@@ -108,7 +108,7 @@
       "scope": "tenant",
       "rationale": "Run the optional advanced-hunting heartbeat query when the default-enabled feature is configured.",
       "evidenceState": "code",
-      "evidence": [{"path": "scripts/postprovision.ps1", "sha256": "7534d69954b7508e15220566adeb48907589304d816fe64345c78ee7ce0c0272"}]
+      "evidence": [{"path": "scripts/postprovision.ps1", "sha256": "4d529d9b03e56f546f60c6278601d11fe97e610d7ef18cb33531349e8e4b66af"}]
     },
     {
       "resource": "https://api.securitycenter.microsoft.com",
@@ -121,7 +121,7 @@
       "scope": "tenant",
       "rationale": "Read Defender machine heartbeat data when its extension-attribute slot is enabled.",
       "evidenceState": "code",
-      "evidence": [{"path": "scripts/postprovision.ps1", "sha256": "7534d69954b7508e15220566adeb48907589304d816fe64345c78ee7ce0c0272"}]
+      "evidence": [{"path": "scripts/postprovision.ps1", "sha256": "4d529d9b03e56f546f60c6278601d11fe97e610d7ef18cb33531349e8e4b66af"}]
     },
     {
       "resource": "https://vault.azure.net",
@@ -147,7 +147,7 @@
       "scope": "solution-archive-key-vault",
       "rationale": "Allow only members of the configured assigned recovery group to perform explicit archive recovery reads.",
       "evidenceState": "code",
-      "evidence": [{"path": "scripts/postprovision.ps1", "sha256": "7534d69954b7508e15220566adeb48907589304d816fe64345c78ee7ce0c0272"}]
+      "evidence": [{"path": "scripts/postprovision.ps1", "sha256": "4d529d9b03e56f546f60c6278601d11fe97e610d7ef18cb33531349e8e4b66af"}]
     }
   ],
   "gaps": [
