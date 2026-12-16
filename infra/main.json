@@ -5,7 +5,7 @@
     "_generator": {
       "name": "bicep",
       "version": "0.46.1.21595",
-      "templateHash": "9608422295056211188"
+      "templateHash": "5161071130955568017"
     }
   },
   "parameters": {
@@ -434,7 +434,7 @@
             "_generator": {
               "name": "bicep",
               "version": "0.46.1.21595",
-              "templateHash": "11226538174841777157"
+              "templateHash": "892521303800835973"
             }
           },
           "parameters": {
@@ -884,6 +884,37 @@
                       "Accept_notification": [
                         "Succeeded"
                       ]
+                    }
+                  },
+                  "Record_route_diagnostics": {
+                    "type": "Compose",
+                    "runAfter": {
+                      "Accept_notification": [
+                        "Succeeded"
+                      ],
+                      "Forward_to_downstream_webhook": [
+                        "Succeeded",
+                        "Failed",
+                        "Skipped",
+                        "TimedOut"
+                      ],
+                      "Forward_to_teams": [
+                        "Succeeded",
+                        "Failed",
+                        "Skipped",
+                        "TimedOut"
+                      ],
+                      "Forward_to_email": [
+                        "Succeeded",
+                        "Failed",
+                        "Skipped",
+                        "TimedOut"
+                      ]
+                    },
+                    "inputs": {
+                      "envelopeRouteStatus": "@coalesce(actions('Post_notification')?['status'], 'Skipped')",
+                      "teamsRouteStatus": "@coalesce(actions('Post_teams')?['status'], 'Skipped')",
+                      "emailRouteStatus": "@coalesce(actions('Post_email')?['status'], 'Skipped')"
                     }
                   },
                   "Accept_notification": {

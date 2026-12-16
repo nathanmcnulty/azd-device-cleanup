@@ -239,6 +239,37 @@
           ]
         }
       },
+      "Record_route_diagnostics": {
+        "type": "Compose",
+        "runAfter": {
+          "Accept_notification": [
+            "Succeeded"
+          ],
+          "Forward_to_downstream_webhook": [
+            "Succeeded",
+            "Failed",
+            "Skipped",
+            "TimedOut"
+          ],
+          "Forward_to_teams": [
+            "Succeeded",
+            "Failed",
+            "Skipped",
+            "TimedOut"
+          ],
+          "Forward_to_email": [
+            "Succeeded",
+            "Failed",
+            "Skipped",
+            "TimedOut"
+          ]
+        },
+        "inputs": {
+          "envelopeRouteStatus": "@coalesce(actions('Post_notification')?['status'], 'Skipped')",
+          "teamsRouteStatus": "@coalesce(actions('Post_teams')?['status'], 'Skipped')",
+          "emailRouteStatus": "@coalesce(actions('Post_email')?['status'], 'Skipped')"
+        }
+      },
       "Accept_notification": {
         "type": "Response",
         "runAfter": {},

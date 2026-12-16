@@ -41,6 +41,23 @@ Describe 'Compiled notification workflow contract' {
             $post.operationOptions | Should -Be 'DisableAsyncPattern'
         }
     }
+    It 'records status-only diagnostics after acceptance and all three independent routes finish' {
+        $diagnostics=$routingActions.Record_route_diagnostics
+        $diagnostics.type | Should -BeExactly 'Compose'
+        @($diagnostics.runAfter.PSObject.Properties.Name | Sort-Object) |
+            Should -Be @('Accept_notification', 'Forward_to_downstream_webhook', 'Forward_to_email', 'Forward_to_teams')
+        $diagnostics.runAfter.Accept_notification | Should -Be @('Succeeded')
+        foreach($route in $routes){
+            $diagnostics.runAfter.($route.outer) | Should -Be @('Succeeded', 'Failed', 'Skipped', 'TimedOut')
+        }
+        @($diagnostics.inputs.PSObject.Properties.Name | Sort-Object) |
+            Should -Be @('emailRouteStatus', 'envelopeRouteStatus', 'teamsRouteStatus')
+        foreach($output in $definition.outputs.PSObject.Properties){
+            $diagnostics.inputs.($output.Name) | Should -BeExactly $output.Value.value
+        }
+        $definition.actions.Validate_envelope.else.actions.PSObject.Properties.Name |
+            Should -Not -Contain 'Record_route_diagnostics'
+    }
     It 'disables added routes by default and removes the whole workflow when notifications are disabled' {
         $template.parameters.logicAppTeamsWebhookUrl.type | Should -Be 'secureString'
         $template.parameters.logicAppEmailWebhookUrl.type | Should -Be 'secureString'
