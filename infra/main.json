@@ -5,7 +5,7 @@
     "_generator": {
       "name": "bicep",
       "version": "0.46.1.21595",
-      "templateHash": "5161071130955568017"
+      "templateHash": "17635391128213220896"
     }
   },
   "parameters": {
@@ -434,7 +434,7 @@
             "_generator": {
               "name": "bicep",
               "version": "0.46.1.21595",
-              "templateHash": "892521303800835973"
+              "templateHash": "11920780393826399576"
             }
           },
           "parameters": {
@@ -1067,6 +1067,15 @@
               "location": "[parameters('location')]",
               "tags": "[parameters('tags')]",
               "properties": {
+                "accessControl": {
+                  "contents": {
+                    "allowedCallerIpAddresses": [
+                      {
+                        "addressRange": "0.0.0.0-0.0.0.0"
+                      }
+                    ]
+                  }
+                },
                 "definition": {
                   "$schema": "https://schema.management.azure.com/providers/Microsoft.Logic/schemas/2016-06-01/workflowdefinition.json#",
                   "contentVersion": "1.0.0.0",

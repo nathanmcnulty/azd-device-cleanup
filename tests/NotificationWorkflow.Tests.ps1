@@ -41,6 +41,12 @@ Describe 'Compiled notification workflow contract' {
             $post.operationOptions | Should -Be 'DisableAsyncPattern'
         }
     }
+    It 'blocks history content access without restricting trigger calls or action execution' {
+        $accessControl=$workflow[0].properties.accessControl
+        @($accessControl.PSObject.Properties.Name) | Should -Be @('contents')
+        @($accessControl.contents.allowedCallerIpAddresses).Count | Should -Be 1
+        $accessControl.contents.allowedCallerIpAddresses[0].addressRange | Should -BeExactly '0.0.0.0-0.0.0.0'
+    }
     It 'records status-only diagnostics after acceptance and all three independent routes finish' {
         $diagnostics=$routingActions.Record_route_diagnostics
         $diagnostics.type | Should -BeExactly 'Compose'

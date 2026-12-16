@@ -134,7 +134,7 @@
       "scope": "solution-archive-key-vault",
       "rationale": "Create versioned recovery archives and their version-bound metadata indexes.",
       "evidenceState": "code",
-      "evidence": [{"path": "infra/resources.bicep", "sha256": "0831b9ea6c2cc4fc9535597b5c0c4dff3848f70032eebf6b089bd887f5821374"}]
+      "evidence": [{"path": "infra/resources.bicep", "sha256": "353c9b57cbfe8e3d8e90b3ff0e600c560c768b4d0ae1ad636a60b023dd8bd355"}]
     },
     {
       "resource": "https://vault.azure.net",

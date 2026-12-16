@@ -12,7 +12,7 @@ Three optional routes run as independent sibling actions:
 
 All three URLs default empty. Existing notification enablement/class defaults, device thresholds and disabling/deletion defaults are unchanged. This feature creates no recipients, connector credentials, Graph grants or sending permissions. Populate only selected HTTPS routes through approved secret-handling deployment input; never commit real URLs. Setting `logicAppNotificationsEnabled=false` removes the workflow and suppresses runbook notifications. Disabling one route does not require extra scopes or prevent the other routes from executing.
 
-The workflow uses secure URL parameters and hides HTTP action inputs and outputs. Each enabled route posts independently. For accepted notifications, a final diagnostic action waits for all three route branches and handles their failures so Azure can expose the workflow outputs. Each output contains only the corresponding child HTTP action status, with `Skipped` for a route that did not run. Check the individual route statuses for routing failures. The overall workflow run can succeed even when a route fails. The producer's callback validates HTTPS, refuses credentials/fragments and redirects, sets a timeout, and retries at most three times. Callback errors are sanitized before notification logging.
+The workflow uses secure URL parameters and marks HTTP action inputs and outputs as secure. The workflow also blocks access to run-history payloads because Azure can retain failed HTTP response bodies. Operators can still read run and route statuses. Each enabled route posts independently. For accepted notifications, a final diagnostic action waits for all three route branches and handles their failures so Azure can expose the workflow outputs. Each output contains only the corresponding child HTTP action status, with `Skipped` for a route that did not run. Check the individual route statuses for routing failures. The overall workflow run can succeed even when a route fails. The producer's callback validates HTTPS, refuses credentials/fragments and redirects, sets a timeout, and retries at most three times. Callback errors are sanitized before notification logging.
 
 An HTTP acknowledgement means the request was accepted by that endpoint; it proves neither recipient-visible delivery nor exactly-once processing. Retries may duplicate an accepted request when the response is lost. Receivers should deduplicate the stable `eventId` (`cleanup.<run-guid>`) if their workflow requires it. Review the selected Logic App and receiver run history separately; this feature does not poll destinations or certify delivery. Teams rendering, email sending, Workflow Definition Language expression execution and cross-route runtime failures still require separate authorized native validation.
 
@@ -230,4 +230,13 @@ values when each route failed in turn and when all routes succeeded. The
 pattern-rejection control kept HTTP400 and skipped all routes before and after
 the change. The synthetic receivers accounted for six successes and three
 intentional failures. These cases used synthetic payloads and receivers.
-Protected-history and recipient-visible delivery qualification remain open.
+
+Separate history checks used synthetic request and response markers. With only
+the action-level security settings, Azure withheld successful HTTP payloads
+but returned failed receiver response bodies. The workflow now also denies
+history-content access through the Logic Apps contents IP restriction. Azure
+confirmed the compiled restriction and returned HTTP 401 for history content
+from all three intentionally failed routes. The original request still returned
+HTTP 202 and each route remained visible as `Failed` in the workflow outputs.
+Recipient-visible Teams rendering and email delivery remain open.
+[Logic Apps history-content controls](https://learn.microsoft.com/en-us/azure/logic-apps/set-up-security-permissions)

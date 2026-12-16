@@ -155,6 +155,15 @@ resource notificationWorkflow 'Microsoft.Logic/workflows@2019-05-01' = if (logic
   location: location
   tags: tags
   properties: {
+    // Azure can retain HTTP failure bodies despite action-level Secure Outputs.
+    // Restrict payload history independently of trigger access and run status.
+    accessControl: {
+      contents: {
+        allowedCallerIpAddresses: [
+          { addressRange: '0.0.0.0-0.0.0.0' }
+        ]
+      }
+    }
     definition: {
       '$schema': 'https://schema.management.azure.com/providers/Microsoft.Logic/schemas/2016-06-01/workflowdefinition.json#'
       contentVersion: '1.0.0.0'
