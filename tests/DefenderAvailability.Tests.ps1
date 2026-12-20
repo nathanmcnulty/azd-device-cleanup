@@ -12,6 +12,7 @@ Describe 'Defender machine inventory failure safety' {
         }
         $script:DefenderResourceUrl = 'https://api.securitycenter.microsoft.com'
         $script:DefenderApiUrl = 'https://api.security.microsoft.com'
+        $script:GraphResourceUrl = 'https://graph.microsoft.com'
     }
 
     BeforeEach {
@@ -26,7 +27,14 @@ Describe 'Defender machine inventory failure safety' {
         Should -Invoke Get-HttpStatusCode -Times 0 -Exactly
     }
 
-    It 'marks Defender unavailable and skips device actions when hunting is disabled' {
+    It 'handles <Case> without device writes' -ForEach @(
+        @{ Case = '404 with hunting disabled'; InventoryAvailable = $false; HuntingEnabled = $false; HuntingAvailable = $true; GuardRuns = $true }
+        @{ Case = '404 with hunting unavailable'; InventoryAvailable = $false; HuntingEnabled = $true; HuntingAvailable = $false; GuardRuns = $true }
+        @{ Case = '404 with a fresh hunting heartbeat'; InventoryAvailable = $false; HuntingEnabled = $true; HuntingAvailable = $true; GuardRuns = $false }
+        @{ Case = '200 with an empty inventory and hunting unavailable'; InventoryAvailable = $true; HuntingEnabled = $true; HuntingAvailable = $false; GuardRuns = $false }
+    ) {
+        $now = (Get-Date).ToUniversalTime()
+        $entraSignIn = if ($InventoryAvailable) { $now.AddDays(-1) } else { $now.AddDays(-120) }
         Mock Get-DeviceCleanupSettings {
             [pscustomobject]@{
                 EnvironmentName = 'offline-test'; SubscriptionId = '00000000-0000-0000-0000-000000000001'
@@ -34,25 +42,61 @@ Describe 'Defender machine inventory failure safety' {
                 DisableAfterDays = 30; DeleteAfterDays = 90; MaxDisableCount = 10; MaxDeleteCount = 10; DisableBatchOverrideCount = $null
                 DisableEnabled = $true; DeleteEnabled = $true; ExclusionGroupId = $null
                 IntuneCheckInAttributeNumber = 0; DefenderCheckInAttributeNumber = 1
-                AdvancedHuntingEnabled = $false; AdvancedHuntingLookbackDays = 30
+                AdvancedHuntingEnabled = $HuntingEnabled; AdvancedHuntingLookbackDays = 30
                 NotificationsEnabled = $false
             }
         }
-        Mock Get-EntraDevices { [pscustomobject]@{ id = 'device-1'; deviceId = 'device-id-1'; displayName = 'Offline Device' } }
+        Mock Invoke-JsonRestMethod {
+            if (-not $InventoryAvailable) { throw 'Defender machines endpoint returned HTTP 404' }
+            [pscustomobject]@{ value = @() }
+        } -ParameterFilter { $Method -eq 'GET' -and $Uri -like '*/api/machines?*' }
+        Mock Invoke-JsonRestMethod {
+            if (-not $HuntingAvailable) { throw 'Advanced hunting endpoint unavailable' }
+            [pscustomobject]@{ results = @([pscustomobject]@{
+                AadDeviceId = 'device-id-1'; SourceTable = 'DeviceInfo'; DeviceName = 'Offline Device'
+                HeartbeatTimestamp = $now.AddDays(-1).ToString('o')
+            }) }
+        } -ParameterFilter { $Method -eq 'POST' -and $Uri -eq 'https://graph.microsoft.com/v1.0/security/runHuntingQuery' }
+        Mock Get-EntraDevices {
+            [pscustomobject]@{
+                id = 'device-1'; deviceId = 'device-id-1'; displayName = 'Offline Device'
+                accountEnabled = $true; approximateLastSignInDateTime = $entraSignIn.ToString('o')
+            }
+        }
         Mock Sync-DeviceCheckInAttributes {
             [pscustomobject]@{ UpdatedCount = 0; RestrictedManagementUnitSkippedCount = 0; DeviceCount = 1 }
         }
         Mock Invoke-DeviceCleanupNotification {}
-        Mock Get-DeviceLifecycleAction { throw 'Lifecycle selection must not run without Defender data' }
+        Mock Disable-EntraDevice {}
+        Mock Save-DeviceArchive {}
+        Mock Remove-EntraDevice {}
+        if ($GuardRuns) {
+            Mock Get-DeviceLifecycleAction { throw 'Lifecycle selection must not run without Defender data' }
+        }
 
         $summary = @(Invoke-DeviceCleanupJob) | Select-Object -Last 1
 
-        $summary.status | Should -Be 'NoAction'
-        $summary.defenderApi.available | Should -BeFalse
-        $summary.defenderApi.failure | Should -Match 'HTTP 404'
         $summary.counts.disableCandidates | Should -Be 0
         $summary.counts.deleteCandidates | Should -Be 0
-        Should -Invoke Get-DeviceLifecycleAction -Times 0 -Exactly
+        Should -Invoke Disable-EntraDevice -Times 0 -Exactly
+        Should -Invoke Save-DeviceArchive -Times 0 -Exactly
+        Should -Invoke Remove-EntraDevice -Times 0 -Exactly
         Should -Invoke Invoke-DeviceCleanupNotification -Times 1 -Exactly
+        $summary.status | Should -Be 'NoAction'
+        $summary.defenderApi.available | Should -Be $InventoryAvailable
+        if ($InventoryAvailable) {
+            $summary.defenderApi.failure | Should -BeNullOrEmpty
+        } else {
+            $summary.defenderApi.failure | Should -Match 'HTTP 404'
+        }
+        $summary.advancedHunting.enabled | Should -Be $HuntingEnabled
+        $summary.advancedHunting.available | Should -Be $HuntingAvailable
+        if ($GuardRuns) {
+            $summary.severity | Should -Be 'Warning'
+            $summary.summaryText | Should -Match 'safety failsafe skipped disable/delete actions'
+            Should -Invoke Get-DeviceLifecycleAction -Times 0 -Exactly
+        } else {
+            $summary.summaryText | Should -Be 'No Entra devices require disable or delete actions.'
+        }
     }
 }

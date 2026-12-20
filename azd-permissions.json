@@ -30,7 +30,7 @@
       "scope": "tenant",
       "rationale": "Write derived extension attributes, disable stale devices, and delete only explicitly enabled eligible devices after archive and index success.",
       "evidenceState": "code",
-      "evidence": [{"path": "runbooks/DeviceCleanup.ps1", "sha256": "4203d3ce4c95cd5a39abadba250d702689b712acccacc97bb18d37e4a9a27d6c"}]
+      "evidence": [{"path": "runbooks/DeviceCleanup.ps1", "sha256": "5b69e7a6bf55c71534fa234eddc945e8a398e727cb219c6885b257909fe2519a"}]
     },
     {
       "resource": "https://graph.microsoft.com",
@@ -56,7 +56,7 @@
       "scope": "configured-exclusion-group",
       "rationale": "Read direct device membership of the configured exclusion group.",
       "evidenceState": "code",
-      "evidence": [{"path": "runbooks/DeviceCleanup.ps1", "sha256": "4203d3ce4c95cd5a39abadba250d702689b712acccacc97bb18d37e4a9a27d6c"}]
+      "evidence": [{"path": "runbooks/DeviceCleanup.ps1", "sha256": "5b69e7a6bf55c71534fa234eddc945e8a398e727cb219c6885b257909fe2519a"}]
     },
     {
       "resource": "https://graph.microsoft.com",
@@ -69,7 +69,7 @@
       "scope": "tenant",
       "rationale": "Read Windows LAPS credentials for an archive-producing delete candidate.",
       "evidenceState": "code",
-      "evidence": [{"path": "runbooks/DeviceCleanup.ps1", "sha256": "4203d3ce4c95cd5a39abadba250d702689b712acccacc97bb18d37e4a9a27d6c"}]
+      "evidence": [{"path": "runbooks/DeviceCleanup.ps1", "sha256": "5b69e7a6bf55c71534fa234eddc945e8a398e727cb219c6885b257909fe2519a"}]
     },
     {
       "resource": "https://graph.microsoft.com",
@@ -82,7 +82,7 @@
       "scope": "tenant",
       "rationale": "Read BitLocker recovery material for an archive-producing delete candidate.",
       "evidenceState": "code",
-      "evidence": [{"path": "runbooks/DeviceCleanup.ps1", "sha256": "4203d3ce4c95cd5a39abadba250d702689b712acccacc97bb18d37e4a9a27d6c"}]
+      "evidence": [{"path": "runbooks/DeviceCleanup.ps1", "sha256": "5b69e7a6bf55c71534fa234eddc945e8a398e727cb219c6885b257909fe2519a"}]
     },
     {
       "resource": "https://graph.microsoft.com",

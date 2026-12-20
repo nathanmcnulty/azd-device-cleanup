@@ -505,6 +505,7 @@ function Get-DefenderMachines {
 function New-DefenderMachineIndex {
     param(
         [Parameter(Mandatory = $true)]
+        [AllowEmptyCollection()]
         [object[]] $Machines
     )
 
