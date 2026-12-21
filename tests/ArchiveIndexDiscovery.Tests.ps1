@@ -39,7 +39,25 @@ Describe 'Version-bound archive index discovery and recovery' {
         $script:index=New-IndexFixture
         $script:metadata=@((New-LegacyFixture),$script:index.Metadata)
         $script:valueCalls=@()
-        $script:archiveResponse=[pscustomobject]@{id='https://archive-vault.vault.azure.net/secrets/archive-device/11111111111111111111111111111111';contentType='application/json';value='{"archivedAt":"2026-10-01T00:00:00Z","laps":{"credentials":[{"password":"RECOVERY_SENTINEL"}]},"bitlocker":[]}' }
+        $script:archivePayload = @{
+            archivedAt = $script:index.Payload.archivedAt
+            cleanupContext = @{cleanupRunId = $script:index.Payload.cleanupRunId}
+            device = @{
+                entraObjectId = $script:index.Payload.entraObjectId.ToUpperInvariant()
+                deviceId = $script:index.Payload.deviceId
+                displayName = $script:index.Payload.displayName
+                serialNumber = $script:index.Payload.serialNumber
+            }
+            intune = @{managedDeviceId = $script:index.Payload.intuneManagedDeviceId}
+            defenderForEndpoint = @{machineId = $script:index.Payload.defenderMachineId}
+            laps = @{credentials = @(@{password = 'RECOVERY_SENTINEL'})}
+            bitlocker = @(@{key = 'BITLOCKER_SENTINEL'})
+        }
+        $script:archiveResponse = [pscustomobject]@{
+            id = 'https://archive-vault.vault.azure.net/secrets/archive-device/11111111111111111111111111111111'
+            contentType = 'application/json'
+            value = $script:archivePayload | ConvertTo-Json -Depth 8 -Compress
+        }
         Mock Get-KeyVaultSecretMetadata { $script:metadata }
         Mock Get-KeyVaultSecretValue {
             param($VaultName,$SecretName,$Version,$ExpectedContentType)
@@ -107,6 +125,79 @@ Describe 'Version-bound archive index discovery and recovery' {
         $script:valueCalls[1].Name | Should -Be 'archive-device'
         $script:valueCalls[1].Version | Should -Be '11111111111111111111111111111111'
         $output | Should -Match 'RECOVERY_SENTINEL'
+        $output | Should -Match 'BITLOCKER_SENTINEL'
+    }
+
+    It 'rejects a <Name> before rendering either recovery field' -ForEach @(
+        @{Name='missing Entra object ID'; Change={ param($p) $p.device.Remove('entraObjectId') }}
+        @{Name='null Entra object ID'; Change={ param($p) $p.device.entraObjectId = $null }}
+        @{Name='malformed Entra object ID'; Change={ param($p) $p.device.entraObjectId = 'DEVICE_SENTINEL' }}
+        @{Name='conflicting Entra object ID'; Change={ param($p) $p.device.entraObjectId = 'eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee' }}
+        @{Name='non-string device ID'; Change={ param($p) $p.device.deviceId = @($p.device.deviceId) }}
+        @{Name='missing indexed device ID'; Change={ param($p) $p.device.Remove('deviceId') }}
+        @{Name='conflicting device ID'; Change={ param($p) $p.device.deviceId = 'eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee' }}
+        @{Name='conflicting display name'; Change={ param($p) $p.device.displayName = 'DEVICE_SENTINEL' }}
+        @{Name='conflicting serial number'; Change={ param($p) $p.device.serialNumber = 'DEVICE_SENTINEL' }}
+        @{Name='missing Intune identity'; Change={ param($p) $p.Remove('intune') }}
+        @{Name='conflicting Intune identity'; Change={ param($p) $p.intune.managedDeviceId = 'eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee' }}
+        @{Name='malformed Defender identity'; Change={ param($p) $p.defenderForEndpoint.machineId = 42 }}
+        @{Name='missing cleanup run ID'; Change={ param($p) $p.cleanupContext.Remove('cleanupRunId') }}
+        @{Name='conflicting cleanup run ID'; Change={ param($p) $p.cleanupContext.cleanupRunId = 'DEVICE_SENTINEL' }}
+        @{Name='conflicting archive timestamp'; Change={ param($p) $p.archivedAt = '2026-10-02T00:00:00Z' }}
+        @{Name='malformed device object'; Change={ param($p) $p.device = @($p.device) }}
+    ) {
+        & $Change $script:archivePayload
+        $script:archiveResponse.value = $script:archivePayload | ConvertTo-Json -Depth 8 -Compress
+        $output = try {
+            Invoke-ArchivedDeviceLookup -KeyVaultName 'archive-vault' -ArchiveVersion '11111111111111111111111111111111' -ShowRecoveryMaterial -AsJson
+        } catch { $_.Exception.Message }
+        $output | Should -BeExactly 'The archived secret payload identity does not match its validated index.'
+        $output | Should -Not -Match 'RECOVERY_SENTINEL|BITLOCKER_SENTINEL|DEVICE_SENTINEL'
+        $script:valueCalls.Count | Should -Be 2
+    }
+
+    It 'rejects repeated identity keys even when a later value matches the index' {
+        $script:archiveResponse.value = $script:archiveResponse.value.Replace('"device":{', '"device":{"entraObjectId":"DEVICE_SENTINEL",')
+        $output = try {
+            Invoke-ArchivedDeviceLookup -KeyVaultName 'archive-vault' -ArchiveVersion '11111111111111111111111111111111' -ShowRecoveryMaterial -AsJson
+        } catch { $_.Exception.Message }
+        $output | Should -BeExactly 'The archived secret payload could not be parsed.'
+        $output | Should -Not -Match 'RECOVERY_SENTINEL|BITLOCKER_SENTINEL|DEVICE_SENTINEL'
+    }
+
+    It 'rejects a malformed timestamp even if the payload and index agree' {
+        $script:index.Metadata.tags.archivedAt = '2026-02-30T00:00:00Z'
+        $script:index.Payload.archivedAt = $script:index.Metadata.tags.archivedAt
+        $script:index.Response.value = $script:index.Payload | ConvertTo-Json -Depth 8 -Compress
+        $script:archivePayload.archivedAt = $script:index.Payload.archivedAt
+        $script:archiveResponse.value = $script:archivePayload | ConvertTo-Json -Depth 8 -Compress
+        $output = try {
+            Invoke-ArchivedDeviceLookup -KeyVaultName 'archive-vault' -ArchiveVersion '11111111111111111111111111111111' -ShowRecoveryMaterial -AsJson
+        } catch { $_.Exception.Message }
+        $output | Should -BeExactly 'The archived secret payload identity does not match its validated index.'
+        $output | Should -Not -Match 'RECOVERY_SENTINEL|BITLOCKER_SENTINEL'
+    }
+
+    It 'sanitizes malformed archive JSON without exposing its content' {
+        $script:archiveResponse.value = '{"laps":"RECOVERY_SENTINEL"'
+        $output = try {
+            Invoke-ArchivedDeviceLookup -KeyVaultName 'archive-vault' -ArchiveVersion '11111111111111111111111111111111' -ShowRecoveryMaterial -AsJson
+        } catch { $_.Exception.Message }
+        $output | Should -BeExactly 'The archived secret payload could not be parsed.'
+        $output | Should -Not -Match 'RECOVERY_SENTINEL'
+    }
+
+    It 'rejects a <Field> array in the index response before reading the archive' -ForEach @(
+        @{Field='id'; Expected='Key Vault secret response identity is invalid.'}
+        @{Field='contentType'; Expected='Key Vault secret response content type is invalid.'}
+        @{Field='value'; Expected='The archive metadata index is invalid.'}
+    ) {
+        $script:index.Response.$Field = @($script:index.Response.$Field)
+        $output = try {
+            Invoke-ArchivedDeviceLookup -KeyVaultName 'archive-vault' -ArchiveVersion '11111111111111111111111111111111' -ShowRecoveryMaterial -AsJson
+        } catch { $_.Exception.Message }
+        $output | Should -BeExactly $Expected
+        $script:valueCalls.Count | Should -Be 1
     }
 
     It 'rejects a wrong exact archive response version before exposing recovery material' {

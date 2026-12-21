@@ -27,7 +27,7 @@ Describe 'Archive reader preserves JSON strings at the transport boundary' {
                 entraObjectId='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';displayName='INDEXED';archivedAt=$script:timestamp;cleanupRunId='synthetic-run';primaryUserState='None'
             }}
         )
-        $script:archivePayload=@{archivedAt=$script:timestamp;laps=@{credentials=@(@{password=$script:timestamp})};bitlocker=@(@{key=$script:timestamp})}
+        $script:archivePayload=@{archivedAt=$script:timestamp;cleanupContext=@{cleanupRunId='synthetic-run'};device=@{entraObjectId=$script:indexPayload.entraObjectId;displayName='INDEXED'};laps=@{credentials=@(@{password=$script:timestamp})};bitlocker=@(@{key=$script:timestamp})}
         Mock Invoke-WebRequest {
             param($Method,$Uri,$Headers)
             $path=([uri]$Uri).AbsolutePath; $script:requests+=$path
@@ -56,10 +56,10 @@ Describe 'Archive reader preserves JSON strings at the transport boundary' {
         $result.bitlocker[0].key | Should -BeExactly $script:timestamp
         $script:requests | Should -Be @('/secrets',"/secrets/$script:indexName","/secrets/archive-device/$script:version")
     }
-    It 'keeps timestamp-shaped secret strings exact in legacy latest recovery' {
-        $result=Invoke-ArchivedDeviceLookup -KeyVaultName 'archive-vault' -DisplayName 'LEGACY' -ShowRecoveryMaterial -AsJson | ConvertFrom-Json -DateKind String
-        $result.laps.credentials[0].password | Should -BeExactly $script:timestamp
-        $script:requests | Should -Be @('/secrets','/secrets/archive-device')
+    It 'does not read a secret value for an unversioned recovery selection' {
+        { Invoke-ArchivedDeviceLookup -KeyVaultName 'archive-vault' -DisplayName 'LEGACY' -ShowRecoveryMaterial -AsJson } |
+            Should -Throw 'Recovery material requires one validated exact-version archive index.'
+        $script:requests | Should -Be @('/secrets')
     }
     It 'still refuses non-string tags received as wire JSON' {
         $script:metadata[0].tags.archivedAt=@{nested='not-a-string'}

@@ -98,32 +98,25 @@ Describe 'Archived device reader safety boundaries' {
         ($output -join "`n") | Should -Not -Match 'RECOVERY_SENTINEL'
     }
 
-    It 'retains the explicit single-record recovery view and reads exactly once' {
-        Mock Get-KeyVaultSecretMetadata { $script:metadataCalls++; return $script:metadata }
+    It 'refuses legacy alias recovery before reading a secret value' {
+        Mock Get-KeyVaultSecretMetadata { $script:metadata }
         $script:metadata = @(New-ArchiveMetadata -Name 'one' -DisplayName 'LT-100')
-        $script:archiveJson = '{"archivedAt":"2026-10-01T00:00:00Z","laps":{"credentials":[{"password":"RECOVERY_SENTINEL"}]},"bitlocker":[{"key":"BITLOCKER_SENTINEL"}]}'
+        $script:archiveJson = '{"laps":{"credentials":[{"password":"RECOVERY_SENTINEL"}]}}'
 
-        $output = @(& {
-                Invoke-ArchivedDeviceLookup -KeyVaultName 'archive-vault' -DisplayName 'LT-100' -ShowRecoveryMaterial -AsJson
-            } *>&1 | Out-String)
+        $output = Capture-Failure -Operation {
+            Invoke-ArchivedDeviceLookup -KeyVaultName 'archive-vault' -DisplayName 'LT-100' -ShowRecoveryMaterial -AsJson
+        }
 
-        $script:valueCalls | Should -Be 1
-        ($output -join "`n") | Should -Match 'RECOVERY_SENTINEL'
-        ($output -join "`n") | Should -Match 'BITLOCKER_SENTINEL'
+        $output | Should -Match 'Recovery material requires one validated exact-version archive index'
+        $output | Should -Not -Match 'RECOVERY_SENTINEL'
+        $script:valueCalls | Should -Be 0
     }
 
     It 'reports zero recovery counts when optional recovery sections are null' {
-        Mock Get-KeyVaultSecretMetadata { $script:metadataCalls++; return $script:metadata }
-        $script:metadata = @(New-ArchiveMetadata -Name 'one' -DisplayName 'LT-100')
-        $script:archiveJson = '{"archivedAt":"2026-10-01T00:00:00Z","laps":null,"bitlocker":null}'
-
-        $output = @(& {
-                Invoke-ArchivedDeviceLookup -KeyVaultName 'archive-vault' -DisplayName 'LT-100' -ShowRecoveryMaterial -AsJson
-            } *>&1 | Out-String)
-
-        $script:valueCalls | Should -Be 1
-        ($output -join "`n") | Should -Match '"lapsCredentialCount":\s*0'
-        ($output -join "`n") | Should -Match '"bitLockerKeyCount":\s*0'
+        $payload = '{"archivedAt":"2026-10-01T00:00:00Z","laps":null,"bitlocker":null}' | ConvertFrom-Json -DateKind String
+        $view = ConvertTo-ArchiveView -SecretName 'one' -ArchivePayload $payload -ShowRecoveryMaterial $true
+        $view.lapsCredentialCount | Should -Be 0
+        $view.bitLockerKeyCount | Should -Be 0
     }
 
     It 'rejects ambiguous recovery before reading any secret value' {
@@ -234,20 +227,6 @@ Describe 'Archived device reader safety boundaries' {
         $output | Should -Not -Match 'recovery-name|TOKEN_SENTINEL'
         $script:requestCalls | Should -Be 1
         $script:tokenCalls | Should -Be 1
-    }
-
-    It 'sanitizes malformed archive JSON without exposing the secret value' {
-        Mock Get-KeyVaultSecretMetadata { $script:metadataCalls++; return $script:metadata }
-        $script:metadata = @(New-ArchiveMetadata -Name 'one')
-        $script:archiveJson = 'SECRET_SENTINEL malformed payload'
-
-        $output = Capture-Failure -Operation {
-            Invoke-ArchivedDeviceLookup -KeyVaultName 'archive-vault' -DisplayName 'LT-100' -ShowRecoveryMaterial
-        }
-
-        $output | Should -Match 'archived secret payload could not be parsed'
-        $output | Should -Not -Match 'SECRET_SENTINEL|malformed payload'
-        $script:valueCalls | Should -Be 1
     }
 
     It 'stops after a native token CLI failure before issuing a request' {
