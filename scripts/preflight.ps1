@@ -48,10 +48,37 @@ if ($CheckInertPilotParameters) {
 . (Join-Path $PSScriptRoot 'PermissionRequirements.ps1')
 . (Join-Path $PSScriptRoot 'DeploymentIntent.ps1')
 
+function Read-PreflightAutomationJobProperties {
+  param(
+    [Parameter(Mandatory = $true)] $Response,
+    [Parameter(Mandatory = $true)] $Job
+  )
+
+  $guidPattern = '\A[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\z'
+  if ($Response.GetType() -ne [System.Management.Automation.PSCustomObject] -or
+      $Response.id -isnot [string] -or -not [string]::Equals($Response.id, $Job.ResourceId, [StringComparison]::OrdinalIgnoreCase) -or
+      $Response.name -isnot [string] -or -not [regex]::IsMatch($Response.name, $guidPattern) -or
+      -not [string]::Equals($Response.name, $Job.ResourceName, [StringComparison]::OrdinalIgnoreCase)) {
+    throw 'Automation job response does not identify its preassigned child resource.'
+  }
+  $properties = $Response.properties
+  if ($null -eq $properties -or $properties.GetType() -ne [System.Management.Automation.PSCustomObject] -or
+      $properties.jobId -isnot [string] -or -not [regex]::IsMatch($properties.jobId, $guidPattern) -or
+      $properties.status -isnot [string] -or -not [regex]::IsMatch($properties.status, '\A[A-Za-z][A-Za-z0-9]*\z') -or
+      $null -eq $properties.runbook -or $properties.runbook.GetType() -ne [System.Management.Automation.PSCustomObject] -or
+      $properties.runbook.name -isnot [string] -or -not [string]::Equals($properties.runbook.name, $Job.RunbookName, [StringComparison]::OrdinalIgnoreCase)) {
+    throw 'Automation job response has an invalid status, runbook or provider job ID.'
+  }
+  $expected = $Job.PSObject.Properties['ProviderJobId']
+  if ($expected -and -not [string]::Equals($properties.jobId, $expected.Value, [StringComparison]::OrdinalIgnoreCase)) {
+    throw 'Automation job provider ID differs from the create response.'
+  }
+  return $properties
+}
+
 function Start-PreflightAutomationJob {
   param(
-    [Parameter(Mandatory = $true)] [string] $ResourceGroupName,
-    [Parameter(Mandatory = $true)] [string] $AutomationAccountName,
+    [Parameter(Mandatory = $true)] [string] $AutomationAccountId,
     [Parameter(Mandatory = $true)] [string] $RunbookName,
     [bool] $AdvancedHuntingEnabled,
     [bool] $LogicAppNotificationsEnabled,
@@ -70,7 +97,53 @@ function Start-PreflightAutomationJob {
     NotifyOnNoAction = if ($LogicAppNotificationsEnabled) { 'true' } else { 'false' }
   }
   if ($ExcludedDeviceGroupId) { $jobParameters.ExcludedDeviceGroupId = $ExcludedDeviceGroupId }
-  Start-AzAutomationRunbook -ResourceGroupName $ResourceGroupName -AutomationAccountName $AutomationAccountName -Name $RunbookName -Parameters $jobParameters
+  $accountPattern = '\A/subscriptions/[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}/resourceGroups/[\w.()\-]+/providers/Microsoft\.Automation/automationAccounts/[\w\-]+\z'
+  if (-not [regex]::IsMatch($AutomationAccountId, $accountPattern, [Text.RegularExpressions.RegexOptions]::IgnoreCase)) {
+    throw 'The selected Automation account ID is malformed.'
+  }
+  $jobName = [guid]::NewGuid().ToString('D')
+  $jobResourceId = "$AutomationAccountId/jobs/$jobName"
+  # Match the Az.Automation SDK wire format for each already-validated string parameter.
+  $wireParameters = @{}
+  foreach ($entry in $jobParameters.GetEnumerator()) {
+    $wireParameters[$entry.Key] = ConvertTo-Json -InputObject $entry.Value -Compress
+  }
+  $payload = @{ properties = @{ runbook = @{ name = $RunbookName }; parameters = $wireParameters } } | ConvertTo-Json -Depth 6 -Compress
+  $response = Invoke-AzRestMethod -Path "${jobResourceId}?api-version=2024-10-23" -Method PUT -Payload $payload -ErrorAction Stop
+  if ($response.StatusCode -ne 201) { throw "Automation job '$jobName' did not return a positive create acknowledgement." }
+  $created = ConvertFrom-Json -InputObject $response.Content -NoEnumerate
+  $job = [pscustomobject]@{ ResourceId = $jobResourceId; ResourceName = $jobName; RunbookName = $RunbookName }
+  $createdProperties = Read-PreflightAutomationJobProperties -Response $created -Job $job
+  return [pscustomobject]@{
+    ResourceId = $jobResourceId
+    ResourceName = $jobName
+    RunbookName = $RunbookName
+    ProviderJobId = $createdProperties.jobId
+  }
+}
+
+function Get-PreflightAutomationJob {
+  param([Parameter(Mandatory = $true)] $Job)
+
+  $response = Invoke-AzRestMethod -Path "$($Job.ResourceId)?api-version=2024-10-23" -Method GET -ErrorAction Stop
+  if ($response.StatusCode -ne 200) { throw "Could not read Automation job '$($Job.ResourceName)'." }
+  $document = ConvertFrom-Json -InputObject $response.Content -NoEnumerate
+  return (Read-PreflightAutomationJobProperties -Response $document -Job $Job)
+}
+
+function Assert-PreflightAutomationJobCompleted {
+  param(
+    [Parameter(Mandatory = $true)] $Properties,
+    [Parameter(Mandatory = $true)] [string] $JobName
+  )
+
+  if (-not [string]::Equals($Properties.status, 'Completed', [StringComparison]::OrdinalIgnoreCase)) {
+    $exception = $Properties.PSObject.Properties['exception']
+    $detail = if ($exception -and $exception.Value -is [string] -and -not [string]::IsNullOrWhiteSpace($exception.Value)) {
+      " Exception: $($exception.Value)"
+    }
+    throw "Preflight automation job '$JobName' ended with status $($Properties.status).$detail"
+  }
 }
 
 function Ensure-AzureCli {
@@ -727,26 +800,24 @@ Write-Host "Preflight checks passed for permissions, Key Vault RBAC/configuratio
 
 if (-not $SkipAutomationJob) {
   $automationValidationStartedAtUtc = (Get-Date).ToUniversalTime()
-  $job = Start-PreflightAutomationJob -ResourceGroupName $resourceGroupName -AutomationAccountName $automationAccountName -RunbookName $runbookName -AdvancedHuntingEnabled $advancedHuntingEnabled -LogicAppNotificationsEnabled $logicAppNotificationsEnabled -ExcludedDeviceGroupId $exclusionGroup.id
+  $job = Start-PreflightAutomationJob -AutomationAccountId $automationAccountId -RunbookName $runbookName -AdvancedHuntingEnabled $advancedHuntingEnabled -LogicAppNotificationsEnabled $logicAppNotificationsEnabled -ExcludedDeviceGroupId $exclusionGroup.id
 
   $deadline = (Get-Date).ToUniversalTime().AddMinutes($AutomationJobTimeoutMinutes)
   do {
     Start-Sleep -Seconds 10
-    $currentJob = Get-AzAutomationJob -ResourceGroupName $resourceGroupName -AutomationAccountName $automationAccountName -Id $job.JobId
+    $currentJob = Get-PreflightAutomationJob -Job $job
   } while (($currentJob.Status -notin @('Completed', 'Failed', 'Stopped', 'Suspended')) -and ((Get-Date).ToUniversalTime() -lt $deadline))
 
   if ($currentJob.Status -notin @('Completed', 'Failed', 'Stopped', 'Suspended')) {
-    throw "Preflight automation job '$($job.JobId)' did not finish within $AutomationJobTimeoutMinutes minute(s)."
+    throw "Preflight automation job '$($job.ResourceName)' did not finish within $AutomationJobTimeoutMinutes minute(s)."
   }
 
-  $interestingMessages = @(Get-InterestingAutomationMessages -ResourceGroupName $resourceGroupName -AutomationAccountName $automationAccountName -JobId $job.JobId)
+  $interestingMessages = @(Get-InterestingAutomationMessages -ResourceGroupName $resourceGroupName -AutomationAccountName $automationAccountName -JobId $job.ResourceName)
   foreach ($message in $interestingMessages) {
     Write-Host $message
   }
 
-  if ($currentJob.Status -ne 'Completed') {
-    throw "Preflight automation job '$($job.JobId)' ended with status $($currentJob.Status). Exception: $($currentJob.Exception)"
-  }
+  Assert-PreflightAutomationJobCompleted -Properties $currentJob -JobName $job.ResourceName
 
   if ($logicAppNotificationsEnabled) {
     $logicAppRun = Wait-ForLogicAppRun `
@@ -765,5 +836,5 @@ if (-not $SkipAutomationJob) {
     Write-Host "Logic App notification validation succeeded. WorkflowRun=$($logicAppRun.name)"
   }
 
-  Write-Host "Safe automation validation succeeded. JobId=$($job.JobId)"
+  Write-Host "Safe automation validation succeeded. JobId=$($job.ProviderJobId) JobName=$($job.ResourceName)"
 }
