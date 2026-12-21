@@ -31,7 +31,11 @@ Describe 'Preflight Automation job does not mutate devices' {
             $name = ($id -split '/')[-1]
             if ($Method -eq 'PUT') {
                 $request = ConvertFrom-Json -InputObject $Payload -AsHashtable
-                $script:submittedParameters = $request.properties.parameters
+                $script:wireParameters = $request.properties.parameters
+                $script:submittedParameters = @{}
+                foreach ($entry in $script:wireParameters.GetEnumerator()) {
+                    $script:submittedParameters[$entry.Key] = ConvertFrom-Json -InputObject $entry.Value -NoEnumerate
+                }
                 $script:submittedRunbook = $request.properties.runbook.name
             }
             if ($Method -eq 'GET' -and $script:foreignReadback) {
@@ -54,6 +58,9 @@ Describe 'Preflight Automation job does not mutate devices' {
         $script:paths[0] | Should -BeExactly "PUT $script:accountId/jobs/$($job.ResourceName)?api-version=2024-10-23"
         $script:submittedRunbook | Should -BeExactly 'cleanup'
         Should -Invoke Invoke-AzRestMethod -Times 1 -Exactly
+        $script:wireParameters.DisableEnabled | Should -BeExactly '"false"'
+        $script:wireParameters.IntuneCheckInAttributeNumber | Should -BeExactly '"0"'
+        $script:wireParameters.ExcludedDeviceGroupId | Should -BeExactly '"ec566a08-466a-4288-922b-fd6a4bffc486"'
         $parameters = $script:submittedParameters
         $parameters.ExcludedDeviceGroupId | Should -Be 'ec566a08-466a-4288-922b-fd6a4bffc486'
         $parameters.DisableEnabled | Should -Be 'false'
@@ -99,6 +106,12 @@ Describe 'Preflight Automation job does not mutate devices' {
         $script:arrayCreate = $true
         { Start-PreflightAutomationJob -AutomationAccountId $script:accountId -RunbookName 'cleanup' } | Should -Throw
         Should -Invoke Invoke-AzRestMethod -Times 1 -Exactly
+    }
+
+    It 'reports the selected child and Failed when the optional exception is missing' {
+        Set-StrictMode -Version Latest
+        { Assert-PreflightAutomationJobCompleted -Properties ([pscustomobject]@{ status='Failed' }) -JobName $script:providerGuid } |
+            Should -Throw "*$script:providerGuid*Failed*"
     }
 
     It 'keeps changed Intune and Defender values dry while planning disable and delete candidates' {

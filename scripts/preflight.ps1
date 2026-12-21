@@ -103,7 +103,12 @@ function Start-PreflightAutomationJob {
   }
   $jobName = [guid]::NewGuid().ToString('D')
   $jobResourceId = "$AutomationAccountId/jobs/$jobName"
-  $payload = @{ properties = @{ runbook = @{ name = $RunbookName }; parameters = $jobParameters } } | ConvertTo-Json -Depth 6 -Compress
+  # Match the Az.Automation SDK wire format for each already-validated string parameter.
+  $wireParameters = @{}
+  foreach ($entry in $jobParameters.GetEnumerator()) {
+    $wireParameters[$entry.Key] = ConvertTo-Json -InputObject $entry.Value -Compress
+  }
+  $payload = @{ properties = @{ runbook = @{ name = $RunbookName }; parameters = $wireParameters } } | ConvertTo-Json -Depth 6 -Compress
   $response = Invoke-AzRestMethod -Path "${jobResourceId}?api-version=2024-10-23" -Method PUT -Payload $payload -ErrorAction Stop
   if ($response.StatusCode -ne 201) { throw "Automation job '$jobName' did not return a positive create acknowledgement." }
   $created = ConvertFrom-Json -InputObject $response.Content -NoEnumerate
@@ -124,6 +129,21 @@ function Get-PreflightAutomationJob {
   if ($response.StatusCode -ne 200) { throw "Could not read Automation job '$($Job.ResourceName)'." }
   $document = ConvertFrom-Json -InputObject $response.Content -NoEnumerate
   return (Read-PreflightAutomationJobProperties -Response $document -Job $Job)
+}
+
+function Assert-PreflightAutomationJobCompleted {
+  param(
+    [Parameter(Mandatory = $true)] $Properties,
+    [Parameter(Mandatory = $true)] [string] $JobName
+  )
+
+  if (-not [string]::Equals($Properties.status, 'Completed', [StringComparison]::OrdinalIgnoreCase)) {
+    $exception = $Properties.PSObject.Properties['exception']
+    $detail = if ($exception -and $exception.Value -is [string] -and -not [string]::IsNullOrWhiteSpace($exception.Value)) {
+      " Exception: $($exception.Value)"
+    }
+    throw "Preflight automation job '$JobName' ended with status $($Properties.status).$detail"
+  }
 }
 
 function Ensure-AzureCli {
@@ -797,9 +817,7 @@ if (-not $SkipAutomationJob) {
     Write-Host $message
   }
 
-  if ($currentJob.Status -ne 'Completed') {
-    throw "Preflight automation job '$($job.ResourceName)' ended with status $($currentJob.Status). Exception: $($currentJob.Exception)"
-  }
+  Assert-PreflightAutomationJobCompleted -Properties $currentJob -JobName $job.ResourceName
 
   if ($logicAppNotificationsEnabled) {
     $logicAppRun = Wait-ForLogicAppRun `
