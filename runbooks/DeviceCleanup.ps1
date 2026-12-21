@@ -329,7 +329,8 @@ function Get-GraphCollection {
     param(
         [Parameter(Mandatory = $true)]
         [string] $Uri,
-        [switch] $RequireCompleteResponse
+        [switch] $RequireCompleteResponse,
+        [string] $CollectionName = 'Exclusion membership'
     )
 
     $token = Get-ManagedIdentityToken -ResourceUrl $script:GraphResourceUrl
@@ -343,7 +344,7 @@ function Get-GraphCollection {
             if ($pageUri.Scheme -cne 'https' -or $pageUri.Host -ine 'graph.microsoft.com' -or $pageUri.Port -ne 443 -or
                 $pageUri.AbsolutePath -cne ([Uri] $Uri).AbsolutePath -or $pageUri.UserInfo -or $pageUri.Fragment -or
                 $visited.ContainsKey($next)) {
-                throw 'Exclusion membership returned an invalid continuation URI.'
+                throw "$CollectionName returned an invalid continuation URI."
             }
             $visited[$next] = $true
         }
@@ -352,7 +353,7 @@ function Get-GraphCollection {
 
         if ($RequireCompleteResponse -and ($null -eq $response -or
             $response.PSObject.Properties.Name -notcontains 'value' -or $response.value -isnot [array])) {
-            throw 'Exclusion membership returned an invalid collection.'
+            throw "$CollectionName returned an invalid collection."
         }
         if ($response.PSObject.Properties.Name -contains 'value') {
             $items += @($response.value)
@@ -361,7 +362,7 @@ function Get-GraphCollection {
         $next = if ($response.PSObject.Properties.Name -contains '@odata.nextLink') {
             $link = $response.'@odata.nextLink'
             if ($RequireCompleteResponse -and ($link -isnot [string] -or [string]::IsNullOrWhiteSpace($link))) {
-                throw 'Exclusion membership returned an invalid continuation URI.'
+                throw "$CollectionName returned an invalid continuation URI."
             }
             $link
         }
@@ -1181,16 +1182,29 @@ function Get-BitLockerArchive {
 
     $filter = [Uri]::EscapeDataString("deviceId eq '$DeviceId'")
     $listUri = "https://graph.microsoft.com/v1.0/informationProtection/bitlocker/recoveryKeys?`$filter=$filter"
-    $rawKeys = @(Get-GraphCollection -Uri $listUri)
+    $rawKeys = @(Get-GraphCollection -Uri $listUri -RequireCompleteResponse -CollectionName 'BitLocker metadata')
 
-    if ($rawKeys.Count -eq 0) {
-        return @()
+    # Bind the complete metadata inventory to this device before requesting any key values.
+    $keyIds = [Collections.Generic.HashSet[guid]]::new()
+    foreach ($rawKey in $rawKeys) {
+        $keyId = [guid]::Empty
+        if ($null -eq $rawKey -or $rawKey.deviceId -isnot [string] -or $rawKey.deviceId -ine $DeviceId -or
+            $rawKey.id -isnot [string] -or -not [guid]::TryParseExact($rawKey.id, 'D', [ref]$keyId) -or
+            $keyId -eq [guid]::Empty -or -not $keyIds.Add($keyId)) {
+            throw 'BitLocker metadata does not identify unique keys for the selected device.'
+        }
     }
 
     $bitlockerKeys = @()
     foreach ($rawKey in $rawKeys) {
         $keyUri = "https://graph.microsoft.com/v1.0/informationProtection/bitlocker/recoveryKeys/$($rawKey.id)?`$select=key"
         $resolved = Get-GraphObject -Uri $keyUri
+
+        if ($null -eq $resolved -or $resolved.key -isnot [string] -or [string]::IsNullOrWhiteSpace($resolved.key) -or
+            ($resolved.PSObject.Properties.Name -contains 'id' -and ($resolved.id -isnot [string] -or $resolved.id -ine $rawKey.id)) -or
+            ($resolved.PSObject.Properties.Name -contains 'deviceId' -and ($resolved.deviceId -isnot [string] -or $resolved.deviceId -ine $DeviceId))) {
+            throw 'BitLocker recovery response is invalid or conflicts with the selected key.'
+        }
 
         $bitlockerKeys += [ordered]@{
             id = $rawKey.id
