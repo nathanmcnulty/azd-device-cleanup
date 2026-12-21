@@ -10,24 +10,50 @@ Describe 'Preflight Automation job does not mutate devices' {
                 . ([scriptblock]::Create($definition.Extent.Text))
             }
         }
-        function Start-AzAutomationRunbook {
-            param($ResourceGroupName, $AutomationAccountName, $Name, $Parameters)
-            throw 'A live Automation job must not run in an offline test.'
+        $script:accountId = '/subscriptions/10000000-0000-4000-8000-000000000001/resourceGroups/rg-offline/providers/Microsoft.Automation/automationAccounts/aa-offline'
+        $script:providerGuid = '10000000-0000-4000-8000-000000000002'
+        function Invoke-AzRestMethod {
+            param($Path,$Method,$Payload,$ErrorAction)
+            throw 'A live Automation request must not run in an offline test.'
         }
     }
 
     BeforeEach {
         $script:submittedParameters = $null
-        Mock Start-AzAutomationRunbook {
-            $script:submittedParameters = $Parameters
-            [pscustomobject]@{ JobId = 'offline-job' }
+        $script:paths = [Collections.Generic.List[string]]::new()
+        $script:foreignReadback = $false
+        $script:providerSubstitution = $false
+        $script:arrayCreate = $false
+        $script:malformedDetail = ''
+        Mock Invoke-AzRestMethod {
+            $script:paths.Add("$Method $Path")
+            $id = $Path.Split('?')[0]
+            $name = ($id -split '/')[-1]
+            if ($Method -eq 'PUT') {
+                $request = ConvertFrom-Json -InputObject $Payload -AsHashtable
+                $script:submittedParameters = $request.properties.parameters
+                $script:submittedRunbook = $request.properties.runbook.name
+            }
+            if ($Method -eq 'GET' -and $script:foreignReadback) {
+                $id = "$script:accountId/jobs/$script:providerGuid"
+                $name = $script:providerGuid
+            }
+            $provider = if ($Method -eq 'GET' -and $script:providerSubstitution) { $name } else { $script:providerGuid }
+            $body = @{ id=$id; name=$name; properties=@{ jobId=$provider; runbook=@{ name=$script:submittedRunbook }; status='Completed' } }
+            if ($Method -eq 'PUT' -and $script:arrayCreate) { $body = @($body) }
+            if ($Method -eq 'GET' -and $script:malformedDetail -eq 'array') { $body.properties = @($body.properties) }
+            if ($Method -eq 'GET' -and $script:malformedDetail -eq 'status') { $body.properties.status = "Comple$([char]0x00ad)ted" }
+            [pscustomobject]@{ StatusCode = if ($Method -eq 'PUT') { 201 } else { 200 }; Content = (ConvertTo-Json -InputObject $body -Depth 5) }
         }
     }
 
     It 'passes explicit zero attribute slots and false lifecycle flags to the published runbook' {
-        $job = Start-PreflightAutomationJob -ResourceGroupName 'rg-offline' -AutomationAccountName 'aa-offline' -RunbookName 'cleanup' -AdvancedHuntingEnabled $true -LogicAppNotificationsEnabled $true -ExcludedDeviceGroupId 'ec566a08-466a-4288-922b-fd6a4bffc486'
-        $job.JobId | Should -Be 'offline-job'
-        Should -Invoke Start-AzAutomationRunbook -Times 1 -Exactly -ParameterFilter { $ResourceGroupName -eq 'rg-offline' -and $AutomationAccountName -eq 'aa-offline' -and $Name -eq 'cleanup' }
+        $job = Start-PreflightAutomationJob -AutomationAccountId $script:accountId -RunbookName 'cleanup' -AdvancedHuntingEnabled $true -LogicAppNotificationsEnabled $true -ExcludedDeviceGroupId 'ec566a08-466a-4288-922b-fd6a4bffc486'
+        $job.ProviderJobId | Should -BeExactly $script:providerGuid
+        $job.ResourceName | Should -Not -BeExactly $script:providerGuid
+        $script:paths[0] | Should -BeExactly "PUT $script:accountId/jobs/$($job.ResourceName)?api-version=2024-10-23"
+        $script:submittedRunbook | Should -BeExactly 'cleanup'
+        Should -Invoke Invoke-AzRestMethod -Times 1 -Exactly
         $parameters = $script:submittedParameters
         $parameters.ExcludedDeviceGroupId | Should -Be 'ec566a08-466a-4288-922b-fd6a4bffc486'
         $parameters.DisableEnabled | Should -Be 'false'
@@ -42,9 +68,42 @@ Describe 'Preflight Automation job does not mutate devices' {
 
     }
 
+    It 'polls the submitted child while independently matching the returned provider GUID' {
+        $job = Start-PreflightAutomationJob -AutomationAccountId $script:accountId -RunbookName 'cleanup'
+        (Get-PreflightAutomationJob -Job $job).status | Should -BeExactly 'Completed'
+        $script:paths[1] | Should -BeExactly "GET $script:accountId/jobs/$($job.ResourceName)?api-version=2024-10-23"
+    }
+
+    It 'rejects a substituted job resource or provider GUID during readback: <Kind>' -ForEach @(
+        @{Kind='child'}
+        @{Kind='provider'}
+    ) {
+        $job = Start-PreflightAutomationJob -AutomationAccountId $script:accountId -RunbookName 'cleanup'
+        $script:foreignReadback = $Kind -eq 'child'
+        $script:providerSubstitution = $Kind -eq 'provider'
+        { Get-PreflightAutomationJob -Job $job } | Should -Throw
+        Should -Invoke Invoke-AzRestMethod -Times 2 -Exactly
+    }
+
+    It 'rejects a malformed job detail projection: <Kind>' -ForEach @(
+        @{Kind='array'}
+        @{Kind='status'}
+    ) {
+        $job = Start-PreflightAutomationJob -AutomationAccountId $script:accountId -RunbookName 'cleanup'
+        $script:malformedDetail = $Kind
+        { Get-PreflightAutomationJob -Job $job } | Should -Throw '*invalid status*'
+        Should -Invoke Invoke-AzRestMethod -Times 2 -Exactly
+    }
+
+    It 'rejects an array-shaped acknowledgement without polling or dispatching again' {
+        $script:arrayCreate = $true
+        { Start-PreflightAutomationJob -AutomationAccountId $script:accountId -RunbookName 'cleanup' } | Should -Throw
+        Should -Invoke Invoke-AzRestMethod -Times 1 -Exactly
+    }
+
     It 'keeps changed Intune and Defender values dry while planning disable and delete candidates' {
         Set-StrictMode -Version Latest
-        $null = Start-PreflightAutomationJob -ResourceGroupName 'rg-offline' -AutomationAccountName 'aa-offline' -RunbookName 'cleanup' -AdvancedHuntingEnabled $false -LogicAppNotificationsEnabled $false
+        $null = Start-PreflightAutomationJob -AutomationAccountId $script:accountId -RunbookName 'cleanup' -AdvancedHuntingEnabled $false -LogicAppNotificationsEnabled $false
         $parameters = $script:submittedParameters
         Mock Get-DeviceCleanupSettings {
             [pscustomobject]@{
