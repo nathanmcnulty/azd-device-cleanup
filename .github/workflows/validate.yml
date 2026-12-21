@@ -74,6 +74,10 @@ jobs:
             printf '%s\n' 'Regenerate infra/main.json from infra/main.bicep with Bicep v0.46.1.' >&2
             exit 1
           fi
+      - name: Test offline notification evidence
+        shell: bash
+        run: python3 -B -m unittest discover -s tools/qualification
+
       - name: Test device action safety
         run: |
           Install-Module Pester -RequiredVersion 6.2.0 -Scope CurrentUser -Force -SkipPublisherCheck

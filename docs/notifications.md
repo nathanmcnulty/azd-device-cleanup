@@ -240,3 +240,33 @@ from all three intentionally failed routes. The original request still returned
 HTTP 202 and each route remained visible as `Failed` in the workflow outputs.
 Recipient-visible Teams rendering and email delivery remain open.
 [Logic Apps history-content controls](https://learn.microsoft.com/en-us/azure/logic-apps/set-up-security-permissions)
+
+## Per-case qualification diagnostics
+
+When qualifying synthetic routes, bind the run to the exact source revision and
+retain the ordered synthetic case plan privately. Compute its SHA-256 from the
+exact plan bytes. Keep callback URLs, recipients, payloads, and customer data
+out of that plan.
+
+The offline recorder in `tools/qualification/notification_evidence.py` takes
+the source revision, plan digest, and a new private directory. Wrap each case in
+`with recorder.case() as case` in plan order. Record the
+`RequiredOutputQualification` stage and call `case.observe_outputs()` with the
+exact run's evaluated output map immediately after readback. Follow with
+`case.observe_child(output_name, status)` after each individual child read.
+Advance to `ReceiverProjections` and `ProtectedHistory` before those checks.
+Allow a failing assertion or interruption to leave the case context before
+handling it so the recorder can retain the terminal state.
+
+Each checkpoint replaces `notification-evidence.json` atomically and holds
+only the case ordinal, stage, result, fixed route names, allowlisted status
+values, and presence and comparison flags. A hard stop may leave an
+`InProgress` checkpoint. A missing value and a present value with an unknown
+status remain distinct. The recorder does not infer evaluated outputs from
+child status or save exception messages, callback URLs, recipient details,
+request or response bodies, or Azure run identifiers. Run the offline tests
+with `python3 -B -m unittest discover -s tools/qualification`.
+
+This tool records observations for future runs. The October 2026 case-level
+evidence remains required for the nine originally deferred pairs under
+[CLEAN-007](https://github.com/nathanmcnulty/azd-device-cleanup/issues/25).
