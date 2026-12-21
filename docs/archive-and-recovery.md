@@ -160,8 +160,7 @@ Examples:
 .\scripts\Get-ArchivedDevice.ps1 -DefenderMachineId "<defender-machine-id>"
 .\scripts\Get-ArchivedDevice.ps1 -PrimaryUserId "<entra-user-object-id>"
 .\scripts\Get-ArchivedDevice.ps1 -PrimaryUserPrincipalName "user@example.com"
-.\scripts\Get-ArchivedDevice.ps1 -ArchiveVersion "<32-hex-key-vault-version>" -ShowRecoveryMaterial
-.\scripts\Get-ArchivedDevice.ps1 -EntraObjectId "<object-guid>" -ShowRecoveryMaterial
+.\scripts\Get-ArchivedDevice.ps1 -SecretName "<archive-secret-name>" -ArchiveVersion "<32-hex-key-vault-version>" -ShowRecoveryMaterial
 ```
 
 Add `-ShowRecoveryMaterial` only when you need the LAPS password or BitLocker
@@ -169,8 +168,11 @@ keys on screen. That switch is explicit recovery authorization for one
 unambiguous record. If a search matches multiple records, the script fails
 before reading any secret value; narrow the search first. Duplicate hostnames
 and UPNs remain separate records and are never treated as a unique identity.
+Recovery material requires a validated `IndexedExactVersion` record. Use the
+secret name and version shown in metadata to select it. A `LegacyLatestAlias`
+provides metadata discovery only.
 
-Ordinary discovery lists Key Vault metadata and performs zero secret-value reads. Valid structurally bound indexes appear as `IndexedExactVersion`; the current unversioned archive metadata remains visible as a `LegacyLatestAlias`. The alias is retained because a newer archive version can exist without an index after a failed second write. Malformed reserved-prefix secrets and legacy rows with a foreign vault authority, UserInfo, a nondefault port, nested tag values, or oversized scalars are quarantined. An explicit UPN selector reads only bounded index values. Indexed recovery revalidates the index schema, tags, hash, selected vault, archive name, and exact version before reading that exact archive version; every index and archive value response must return the requested public-vault identity and expected content type, and indexed recovery never falls back to latest.
+Ordinary discovery lists Key Vault metadata and performs zero secret-value reads. Valid structurally bound indexes appear as `IndexedExactVersion`; the current unversioned archive metadata remains visible as a `LegacyLatestAlias`. The alias is retained because a newer archive version can exist without an index after a failed second write. Malformed reserved-prefix secrets and legacy rows with a foreign vault authority, UserInfo, a nondefault port, nested tag values, or oversized scalars are quarantined. An explicit UPN selector reads only bounded index values. Indexed recovery revalidates the index schema, tags, hash, selected vault, archive name, and exact version before reading that exact archive version; every index and archive value response must return the requested public-vault identity and expected content type, and indexed recovery never falls back to latest. Before rendering recovery material, the reader binds the archive body to that validated index using the Entra object ID, archive timestamp, cleanup run ID, and the corresponding device identifiers and metadata when present. It refuses malformed JSON, duplicate JSON names, and missing or conflicting identity fields without displaying the archive payload.
 
 Each archived secret now carries searchable metadata in both the JSON payload and Key Vault tags, including:
 
@@ -190,7 +192,7 @@ Before you rely on this in production, run at least one full recovery drill with
 1. Trigger an archive-producing delete path in a safe test scope.
 2. Locate the archived record with `scripts\Get-ArchivedDevice.ps1` by display name, device ID, serial number, or one of the source-specific IDs.
 3. Confirm the summary view includes the identifiers and heartbeat evidence you expect before revealing recovery material.
-4. Re-run with `-ShowRecoveryMaterial` only for the one record you intend to inspect.
+4. Re-run with the exact `IndexedExactVersion` secret name and archive version, and add `-ShowRecoveryMaterial`.
 5. Validate that the LAPS and BitLocker material is sufficient for your real operator process, then document where your team stores or records the recovery outcome.
 
 This solution preserves **recovery material and cleanup evidence**, not a full device restore workflow. Re-enrollment, domain rejoin, and any downstream Intune or Defender cleanup still follow your existing operational process.

@@ -221,7 +221,8 @@ function Get-OptionalPropertyValue {
   param(
     [object] $Object,
     [Parameter(Mandatory = $true)]
-    [string] $Name
+    [string] $Name,
+    [switch] $PreserveCollection
   )
 
   if ($null -eq $Object) {
@@ -233,6 +234,7 @@ function Get-OptionalPropertyValue {
       return $null
     }
 
+    if ($PreserveCollection) { return ,$Object[$Name] }
     return $Object[$Name]
   }
 
@@ -241,6 +243,7 @@ function Get-OptionalPropertyValue {
     return $null
   }
 
+  if ($PreserveCollection) { return ,$property[0].Value }
   return $property[0].Value
 }
 
@@ -256,7 +259,8 @@ function Assert-KeyVaultSecretResponse {
   Assert-KeyVaultName -VaultName $VaultName
   Assert-SecretName -SecretName $SecretName
   $VaultName = $VaultName.ToLowerInvariant()
-  $id = [string](Get-OptionalPropertyValue -Object $Response -Name 'id')
+  $id = Get-OptionalPropertyValue -PreserveCollection -Object $Response -Name 'id'
+  if ($id -isnot [string]) { throw 'Key Vault secret response identity is invalid.' }
   $parsed = $null
   try { $parsed = [Uri]::new($id) } catch { $parsed = $null }
   if ($null -eq $parsed -or $parsed.Scheme -cne 'https' -or $parsed.Port -ne 443 -or
@@ -269,8 +273,9 @@ function Assert-KeyVaultSecretResponse {
   if (-not [string]::IsNullOrWhiteSpace($Version) -and $returnedVersion -cne $Version.ToLowerInvariant()) {
     throw 'Key Vault secret response identity is invalid.'
   }
+  $contentType = Get-OptionalPropertyValue -PreserveCollection -Object $Response -Name 'contentType'
   if (-not [string]::IsNullOrWhiteSpace($ExpectedContentType) -and
-      [string](Get-OptionalPropertyValue -Object $Response -Name 'contentType') -cne $ExpectedContentType) {
+      ($contentType -isnot [string] -or $contentType -cne $ExpectedContentType)) {
     throw 'Key Vault secret response content type is invalid.'
   }
   return $Response
@@ -486,8 +491,8 @@ function ConvertFrom-ValidatedArchiveIndex {
   )
   $VaultName = $VaultName.ToLowerInvariant()
   $SecretResponse = Assert-KeyVaultSecretResponse -Response $SecretResponse -VaultName $VaultName -SecretName $TagSummary.IndexSecretName -ExpectedContentType 'application/vnd.azd-device-cleanup.archive-index+json;v=1'
-  $raw = [string](Get-OptionalPropertyValue -Object $SecretResponse -Name 'value')
-  if ([string]::IsNullOrWhiteSpace($raw) -or [Text.Encoding]::UTF8.GetByteCount($raw) -gt 8192) { throw 'The archive metadata index is invalid.' }
+  $raw = Get-OptionalPropertyValue -PreserveCollection -Object $SecretResponse -Name 'value'
+  if ($raw -isnot [string] -or [string]::IsNullOrWhiteSpace($raw) -or [Text.Encoding]::UTF8.GetByteCount($raw) -gt 8192) { throw 'The archive metadata index is invalid.' }
   $required = @('schemaVersion','kind','archiveSecretName','archiveSecretVersion','archiveSecretId','entraObjectId','deviceId','displayName','serialNumber','intuneManagedDeviceId','defenderMachineId','archivedAt','cleanupRunId','primaryUserState','primaryUserId','primaryUserPrincipalName')
   $document = $null
   try {
@@ -637,6 +642,58 @@ function ConvertTo-Summary {
   }
 }
 
+function Assert-ArchivePayloadIdentity {
+  param(
+    [AllowNull()][object]$Payload,
+    [Parameter(Mandatory = $true)][object]$Index
+  )
+
+  $message = 'The archived secret payload identity does not match its validated index.'
+  $device = Get-OptionalPropertyValue -PreserveCollection -Object $Payload -Name 'device'
+  $context = Get-OptionalPropertyValue -PreserveCollection -Object $Payload -Name 'cleanupContext'
+  $intune = Get-OptionalPropertyValue -PreserveCollection -Object $Payload -Name 'intune'
+  $defender = Get-OptionalPropertyValue -PreserveCollection -Object $Payload -Name 'defenderForEndpoint'
+  if ($Payload -isnot [pscustomobject] -or $device -isnot [pscustomobject] -or $context -isnot [pscustomobject] -or
+      ($null -ne $intune -and $intune -isnot [pscustomobject]) -or
+      ($null -ne $defender -and $defender -isnot [pscustomobject])) {
+    throw $message
+  }
+
+  $timestamp = Get-OptionalPropertyValue -PreserveCollection -Object $Payload -Name 'archivedAt'
+  $runId = Get-OptionalPropertyValue -PreserveCollection -Object $context -Name 'cleanupRunId'
+  $parsedTimestamp = [DateTimeOffset]::MinValue
+  if ($timestamp -isnot [string] -or $timestamp -cne $Index.archivedAt -or
+      $timestamp -cnotmatch '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,7})?(?:Z|[+-]\d{2}:\d{2})\z' -or
+      -not [DateTimeOffset]::TryParse($timestamp, [CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$parsedTimestamp) -or
+      $runId -isnot [string] -or $runId -cnotmatch '^[^\s\p{Cc}]{1,128}\z' -or $runId -cne $Index.cleanupRunId) {
+    throw $message
+  }
+
+  $guidPattern = '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z'
+  $identities = @(
+    @{ Value = Get-OptionalPropertyValue -PreserveCollection -Object $device -Name 'entraObjectId'; Expected = $Index.entraObjectId; Pattern = $guidPattern }
+    @{ Value = Get-OptionalPropertyValue -PreserveCollection -Object $device -Name 'deviceId'; Expected = $Index.deviceId; Pattern = $guidPattern }
+    @{ Value = Get-OptionalPropertyValue -PreserveCollection -Object $intune -Name 'managedDeviceId'; Expected = $Index.intuneManagedDeviceId; Pattern = $guidPattern }
+    @{ Value = Get-OptionalPropertyValue -PreserveCollection -Object $defender -Name 'machineId'; Expected = $Index.defenderMachineId; Pattern = '^[0-9a-f]{40}\z' }
+  )
+  foreach ($identity in $identities) {
+    $value = $identity.Value
+    if ($null -eq $value -or ($value -is [string] -and [string]::IsNullOrWhiteSpace($value))) {
+      if ($null -ne $identity.Expected) { throw $message }
+      continue
+    }
+    if ($value -isnot [string] -or $value -notmatch $identity.Pattern -or $value -ine $identity.Expected) {
+      throw $message
+    }
+  }
+
+  foreach ($name in @('displayName', 'serialNumber')) {
+    $value = Get-OptionalPropertyValue -PreserveCollection -Object $device -Name $name
+    if ($value -is [string] -and [string]::IsNullOrWhiteSpace($value)) { $value = $null }
+    if (($null -ne $value -and $value -isnot [string]) -or $value -cne $Index.$name) { throw $message }
+  }
+}
+
 function ConvertTo-ArchiveView {
   param(
     [Parameter(Mandatory = $true)]
@@ -769,26 +826,32 @@ function Invoke-ArchivedDeviceLookup {
   $secretName = [string]$selected.SecretName
   if ([string]::IsNullOrWhiteSpace($secretName)) { throw 'The matched archive record has an invalid secret identity.' }
   Assert-SecretName -SecretName $secretName
-  $selectedVersion = ''
-  if ($selected.RecordType -eq 'IndexedExactVersion') {
-    $indexSecret = Get-KeyVaultSecretValue -VaultName $KeyVaultName -SecretName $selected.IndexSecretName -ExpectedContentType 'application/vnd.azd-device-cleanup.archive-index+json;v=1'
-    $indexValue = ConvertFrom-ValidatedArchiveIndex -SecretResponse $indexSecret -TagSummary $selected -VaultName $KeyVaultName
-    $selectedVersion = [string]$indexValue.archiveSecretVersion
+  if ($selected.RecordType -ne 'IndexedExactVersion') {
+    throw 'Recovery material requires one validated exact-version archive index.'
   }
+  $indexSecret = Get-KeyVaultSecretValue -VaultName $KeyVaultName -SecretName $selected.IndexSecretName -ExpectedContentType 'application/vnd.azd-device-cleanup.archive-index+json;v=1'
+  $indexValue = ConvertFrom-ValidatedArchiveIndex -SecretResponse $indexSecret -TagSummary $selected -VaultName $KeyVaultName
+  $selectedVersion = [string]$indexValue.archiveSecretVersion
   $secret = Get-KeyVaultSecretValue -VaultName $KeyVaultName -SecretName $secretName -Version $selectedVersion -ExpectedContentType 'application/json'
   $secret = Assert-KeyVaultSecretResponse -Response $secret -VaultName $KeyVaultName -SecretName $secretName -Version $selectedVersion -ExpectedContentType 'application/json'
-  $secretValue = Get-OptionalPropertyValue -Object $secret -Name 'value'
-  if ([string]::IsNullOrWhiteSpace([string]$secretValue)) {
+  $secretValue = Get-OptionalPropertyValue -PreserveCollection -Object $secret -Name 'value'
+  if ($secretValue -isnot [string] -or [string]::IsNullOrWhiteSpace($secretValue)) {
     throw 'The archived secret has no payload value.'
   }
 
   try {
-    $archivePayload = ([string]$secretValue) | ConvertFrom-Json -DateKind String -Depth 20 -ErrorAction Stop
+    $options = [System.Text.Json.JsonDocumentOptions]::new()
+    $options.MaxDepth = 20
+    $options.AllowDuplicateProperties = $false
+    $document = [System.Text.Json.JsonDocument]::Parse($secretValue, $options)
+    $document.Dispose()
+    $archivePayload = ConvertFrom-Json -InputObject $secretValue -NoEnumerate -DateKind String -Depth 20 -ErrorAction Stop
   }
   catch {
     throw 'The archived secret payload could not be parsed.'
   }
 
+  Assert-ArchivePayloadIdentity -Payload $archivePayload -Index $indexValue
   $view = ConvertTo-ArchiveView -SecretName $secretName -ArchivePayload $archivePayload -ShowRecoveryMaterial:$ShowRecoveryMaterial
 
   if ($AsJson) {
