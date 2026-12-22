@@ -185,8 +185,14 @@ Describe 'Bounded primary archive user collection' {
     It 'keeps the LAPS query marker outside the interpolated device id' {
         $script:lapsUri=$null
         Mock Get-GraphObject { param($Uri);$script:lapsUri=$Uri;$null }
-        Get-LapsArchive -EntraObjectId 'entra-object-1' | Should -BeNullOrEmpty
-        $script:lapsUri | Should -Be 'https://graph.microsoft.com/v1.0/directory/deviceLocalCredentials/entra-object-1?$select=credentials'
+        Get-LapsArchive -DeviceId 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' | Should -BeNullOrEmpty
+        $script:lapsUri | Should -Be 'https://graph.microsoft.com/v1.0/directory/deviceLocalCredentials/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa?$select=credentials'
+    }
+
+    It 'rejects an invalid LAPS deviceId before requesting any Graph data' {
+        Mock Get-GraphObject { throw 'Unexpected Graph call.' }
+        { Get-LapsArchive -DeviceId 'invalid-device-id' } | Should -Throw '*invalid LAPS device identifier*'
+        Should -Invoke Get-GraphObject -Times 0 -Exactly
     }
 
     It 'validates the matching LAPS response ID before decoding the synthetic payload' {
@@ -203,7 +209,7 @@ Describe 'Bounded primary archive user collection' {
             }
         }
         Mock Decode-LapsPassword { 'synthetic-decoded' }
-        $archive = Get-LapsArchive -EntraObjectId 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+        $archive = Get-LapsArchive -DeviceId 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
         $archive.credentials[0].password | Should -BeExactly 'synthetic-decoded'
         Should -Invoke Decode-LapsPassword -Times 1 -Exactly -ParameterFilter { $PasswordBase64 -eq 'synthetic-input' }
     }
@@ -220,8 +226,8 @@ Describe 'Bounded primary archive user collection' {
         })
         Mock Get-GraphObject { $script:lapsResponse }
         Mock Decode-LapsPassword { throw 'Synthetic decode must not be reached.' }
-        { Get-LapsArchive -EntraObjectId 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' } |
-            Should -Throw 'The LAPS response does not identify the selected Entra device object.'
+        { Get-LapsArchive -DeviceId 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' } |
+            Should -Throw 'The LAPS response does not identify the selected deviceId.'
         Should -Invoke Decode-LapsPassword -Times 0 -Exactly
     }
 
@@ -230,9 +236,9 @@ Describe 'Bounded primary archive user collection' {
             $response = [System.Net.Http.HttpResponseMessage]::new([System.Net.HttpStatusCode]::NotFound)
             throw [Microsoft.PowerShell.Commands.HttpResponseException]::new('Synthetic missing escrow.', $response)
         }
-        Get-LapsArchive -EntraObjectId 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' | Should -BeNullOrEmpty
+        Get-LapsArchive -DeviceId 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' | Should -BeNullOrEmpty
         Mock Get-GraphObject { [pscustomobject]@{id='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';credentials=@()} }
-        Get-LapsArchive -EntraObjectId 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' | Should -BeNullOrEmpty
+        Get-LapsArchive -DeviceId 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' | Should -BeNullOrEmpty
     }
 
     It 'performs zero Graph calls when disabled' {

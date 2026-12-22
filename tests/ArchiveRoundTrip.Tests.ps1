@@ -54,7 +54,7 @@ Describe 'Offline lifecycle archive round trip' {
                                     }
                                     return [pscustomobject]@{ value = $members }
                                 }
-                                "/v1.0/directory/deviceLocalCredentials/$($Fixture.Device.id)" {
+                                "/v1.0/directory/deviceLocalCredentials/$($Fixture.Device.deviceId)" {
                                     if ($Fixture.DenyGraphEscrow) { throw [System.Net.Http.HttpRequestException]::new('Synthetic escrow denial.', $null, [System.Net.HttpStatusCode]::Forbidden) }
                                     return $Fixture.Laps
                                 }
@@ -181,7 +181,7 @@ Describe 'Offline lifecycle archive round trip' {
             '@odata.type' = '#microsoft.graph.device'
         }) }
         $script:fixture.Laps = [pscustomobject]@{
-            id = $script:fixture.Device.id
+            id = $script:fixture.Device.deviceId
             deviceName = $script:fixture.Device.displayName
             lastBackupDateTime = '2020-01-01T00:00:00Z'
             refreshDateTime = $null
@@ -257,8 +257,8 @@ Describe 'Offline lifecycle archive round trip' {
             $script:fixture.WriterRequests.Count | Should -Be 0
         }
 
-        It 'stops before BitLocker and either vault write for a conflicting LAPS response ID' {
-            $script:fixture.Laps.id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+        It 'stops before BitLocker and either vault write when LAPS returns the Entra object ID' {
+            $script:fixture.Laps.id = $script:fixture.Device.id
             { Invoke-DeviceRecoveryDrill @drill } | Should -Throw 'Archive recovery evidence collection failed.'
             $script:fixture.Store.Count | Should -Be 0
             @($script:fixture.WriterRequests | Where-Object { $_.Method -ne 'GET' -or $_.Path -match 'bitlocker' }).Count | Should -Be 0

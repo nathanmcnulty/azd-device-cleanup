@@ -1130,10 +1130,15 @@ function Decode-LapsPassword {
 function Get-LapsArchive {
     param(
         [Parameter(Mandatory = $true)]
-        [string] $EntraObjectId
+        [string] $DeviceId
     )
 
-    $uri = "https://graph.microsoft.com/v1.0/directory/deviceLocalCredentials/${EntraObjectId}?`$select=credentials"
+    $target = [guid]::Empty
+    if (-not [guid]::TryParseExact($DeviceId, 'D', [ref] $target) -or $target -eq [guid]::Empty) {
+        throw 'The selected device has an invalid LAPS device identifier.'
+    }
+    $deviceKey = $target.ToString('D')
+    $uri = "https://graph.microsoft.com/v1.0/directory/deviceLocalCredentials/${deviceKey}?`$select=credentials"
 
     try {
         $raw = Get-GraphObject -Uri $uri
@@ -1152,11 +1157,9 @@ function Get-LapsArchive {
     }
 
     $responseId = $raw.PSObject.Properties['id']
-    $parsedId = [guid]::Empty
     if ($raw -isnot [pscustomobject] -or $null -eq $responseId -or $responseId.Value -isnot [string] -or
-        -not [guid]::TryParseExact($responseId.Value, 'D', [ref] $parsedId) -or $parsedId -eq [guid]::Empty -or
-        -not [string]::Equals($responseId.Value, $EntraObjectId, [StringComparison]::OrdinalIgnoreCase)) {
-        throw 'The LAPS response does not identify the selected Entra device object.'
+        -not [string]::Equals($responseId.Value, $deviceKey, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'The LAPS response does not identify the selected deviceId.'
     }
 
     $credentials = @()
@@ -2046,7 +2049,7 @@ function Save-DeviceArchive {
 
     $secretDisplayName = if ([string]::IsNullOrWhiteSpace($Device.displayName)) { 'unnamed-device' } else { $Device.displayName }
     try {
-        $lapsArchive = Get-LapsArchive -EntraObjectId $Device.id
+        $lapsArchive = Get-LapsArchive -DeviceId $Device.deviceId
         $bitLockerArchive = @(Get-BitLockerArchive -DeviceId $Device.deviceId)
     }
     catch { throw 'Archive recovery evidence collection failed.' }
