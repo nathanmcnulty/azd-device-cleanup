@@ -952,6 +952,29 @@ Describe 'Offline preprovision and postprovision hooks' {
     $fixture.writes.Count | Should -Be 0
   }
 
+  It 'rejects scheduled manual recovery selector <selectorName> even when empty' -ForEach @(
+    @{ selectorName = 'RecoveryDrillObjectId' }
+    @{ selectorName = 'RecoveryDrillDeviceId' }
+    @{ selectorName = 'RecoveryDrillGroupId' }
+  ) {
+    $null = Approve-OfflinePreview $fixture
+    $null = Invoke-OfflinePost
+    $fixture.link.properties.parameters[$selectorName] = ''
+    $fixture.writes.Clear()
+    { & (Join-Path $repo 'scripts/preprovision.ps1') } | Should -Throw '*pins a manual-only recovery drill selector*'
+    $fixture.writes.Count | Should -Be 0
+  }
+
+  It 'rejects a published nonempty manual recovery selector default before writes' {
+    $null = Approve-OfflinePreview $fixture
+    $null = Invoke-OfflinePost
+    $fixture.content = $fixture.content.Replace(
+      "[string] `$RecoveryDrillGroupId = ''", "[string] `$RecoveryDrillGroupId = '55555555-5555-4555-8555-555555555555'")
+    $fixture.writes.Clear()
+    { & (Join-Path $repo 'scripts/preprovision.ps1') } | Should -Throw '*manual-only recovery drill selector has a nonempty runbook default*'
+    $fixture.writes.Count | Should -Be 0
+  }
+
   It 'blocks a changed published default between preview and postprovision' {
     $null = Approve-OfflinePreview $fixture
     $null = Invoke-OfflinePost

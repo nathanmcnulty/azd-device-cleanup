@@ -328,6 +328,9 @@ function ConvertTo-DeviceCleanupScheduleLink {
     $parameters[$key] = $rawParameters[$key]
   }
   if ($parameters.ContainsKey('DisableBatchOverrideCount')) { throw "Schedule link '$($Link.id)' pins the one-off DisableBatchOverrideCount. $DeviceCleanupMigration" }
+  foreach ($name in @('RecoveryDrillObjectId', 'RecoveryDrillDeviceId', 'RecoveryDrillGroupId')) {
+    if ($parameters.ContainsKey($name)) { throw "Schedule link '$($Link.id)' pins a manual-only recovery drill selector. $DeviceCleanupMigration" }
+  }
   $Link.properties.parameters = $parameters
   return $Link
 }
@@ -779,6 +782,9 @@ function Get-DeviceCleanupLiteralDefaults {
         $literal -isnot [System.Management.Automation.Language.StringConstantExpressionAst] -or
         $literal.StringConstantType -ne 'SingleQuoted' -or $literal.Value -match '\A__[A-Z][A-Z_]+__\z|[\r\n]') {
       throw "A runbook default is missing, computed or unrecognized. $DeviceCleanupMigration"
+    }
+    if ($name -cin @('RecoveryDrillObjectId', 'RecoveryDrillDeviceId', 'RecoveryDrillGroupId') -and $literal.Value -cne '') {
+      throw "A manual-only recovery drill selector has a nonempty runbook default. $DeviceCleanupMigration"
     }
     $defaults[$name] = $literal.Value
     $extent = $literal.Extent
