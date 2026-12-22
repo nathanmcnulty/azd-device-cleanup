@@ -28,6 +28,18 @@ def _status(value):
     return value if type(value) is str and value in STATUSES else None
 
 
+def _sync_directory(directory):
+    # POSIX rename publishes the entry atomically, but the directory update
+    # needs its own sync to survive an abrupt shutdown.
+    if os.name != "posix":
+        return
+    descriptor = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
 class NotificationEvidence:
     """Record serial cases in a new private directory owned by this probe."""
 
@@ -46,10 +58,11 @@ class NotificationEvidence:
         }
         self.active = None
         self._save()
+        _sync_directory(self.directory.parent)
 
     def _save(self):
-        # Replace only after the complete checkpoint is flushed. If a write
-        # fails, the last successful checkpoint is still readable.
+        # Replace only after the complete checkpoint is flushed. Then sync the
+        # directory entry before reporting that the checkpoint was saved.
         descriptor, file_name = tempfile.mkstemp(dir=self.directory)
         temporary = Path(file_name)
         try:
@@ -59,6 +72,7 @@ class NotificationEvidence:
                 stream.flush()
                 os.fsync(stream.fileno())
             temporary.replace(self.directory / "notification-evidence.json")
+            _sync_directory(self.directory)
         finally:
             temporary.unlink(missing_ok=True)
 
