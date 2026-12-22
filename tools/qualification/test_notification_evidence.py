@@ -80,7 +80,9 @@ class NotificationEvidenceTests(unittest.TestCase):
                             "emailRouteStatus": {"type": "String", "value": "private URL"},
                         })
                         case.observe_child("emailRouteStatus", "private URL")
-                        case.stage(stage)
+                        case.stage("ReceiverProjections")
+                        if stage == "ProtectedHistory":
+                            case.stage(stage)
                         raise ValueError("private receiver response")
                 record = self.cases()[-1]
                 self.assertEqual(record["stage"], stage)
@@ -106,10 +108,37 @@ class NotificationEvidenceTests(unittest.TestCase):
                 initial = self.receipt.read_bytes()
                 with patch.object(Path, "replace", side_effect=OSError("disk failure")):
                     with self.assertRaises(OSError) as checkpoint:
-                        case.stage("ReceiverProjections")
+                        case.stage("RequiredOutputQualification")
                     self.assertEqual(self.receipt.read_bytes(), initial)
                     self.assertEqual(list(self.directory.iterdir()), [self.receipt])
                     raise checkpoint.exception
+
+    def test_cannot_skip_output_qualification(self):
+        with self.assertRaisesRegex(ValueError, "stage order"):
+            with self.evidence.case() as case:
+                case.stage("ReceiverProjections")
+        record, = self.cases()
+        self.assertEqual((record["stage"], record["outcome"]), ("Invocation", "Failed"))
+
+    def test_cannot_leave_output_stage_before_checkpointing_declarations(self):
+        with self.assertRaisesRegex(ValueError, "checkpoint outputs"):
+            with self.evidence.case() as case:
+                case.stage("RequiredOutputQualification")
+                case.stage("ReceiverProjections")
+        record, = self.cases()
+        self.assertEqual((record["stage"], record["outcome"]), ("RequiredOutputQualification", "Failed"))
+
+    def test_cannot_overwrite_later_failure_stage_with_regressed_stage(self):
+        with self.assertRaisesRegex(ValueError, "stage order"):
+            with self.evidence.case() as case:
+                case.stage("RequiredOutputQualification")
+                case.observe_outputs({})
+                case.stage("ReceiverProjections")
+                case.stage("ProtectedHistory")
+                case.stage("RequiredOutputQualification")
+        record, = self.cases()
+        self.assertEqual((record["stage"], record["outcome"]), ("ProtectedHistory", "Failed"))
+        self.assertEqual(len(record["outputs"]), 3)
 
     def test_active_checkpoint_is_visible_before_the_case_exits(self):
         with self.evidence.case() as case:
