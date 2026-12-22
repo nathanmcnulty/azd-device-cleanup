@@ -254,7 +254,11 @@ the source revision, plan digest, and a new private directory. Wrap each case in
 `RequiredOutputQualification` stage and call `case.observe_outputs()` with the
 exact run's evaluated output map immediately after readback. Follow with
 `case.observe_child(output_name, status)` after each individual child read.
-Advance to `ReceiverProjections` and `ProtectedHistory` before those checks.
+Advance to `ReceiverProjections` and `ProtectedHistory` in order before those
+checks. The recorder rejects skipped or backward stages and requires an output
+declaration checkpoint before advancing to receiver projections. Missing or
+invalid declarations remain recorded observations. The probe still decides
+which outcomes satisfy its case plan.
 Allow a failing assertion or interruption to leave the case context before
 handling it so the recorder can retain the terminal state.
 

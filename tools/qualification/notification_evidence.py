@@ -110,6 +110,12 @@ class NotificationEvidence:
     def stage(self, stage):
         if self.active is None or stage not in STAGES:
             raise ValueError("Expected a recognized stage for an active case")
+        current = STAGES.index(self.active["stage"])
+        advance = STAGES.index(stage) - current
+        if advance not in (0, 1):
+            raise ValueError("Expected the next stage in qualification stage order")
+        if advance and STAGES[current] == "RequiredOutputQualification" and not self.active["outputs"]:
+            raise ValueError("Expected the recorder to checkpoint outputs before advancing")
         self.active["stage"] = stage
         self._save()
 
