@@ -25,7 +25,10 @@ param(
     [string] $SubscriptionId = '__AZURE_SUBSCRIPTION_ID__',
     [string] $ResourceGroupName = '__AZURE_RESOURCE_GROUP__',
     [string] $AutomationAccountName = '__AUTOMATION_ACCOUNT_NAME__',
-    [string] $AutomationRunbookName = '__AUTOMATION_RUNBOOK_NAME__'
+    [string] $AutomationRunbookName = '__AUTOMATION_RUNBOOK_NAME__',
+    [string] $RecoveryDrillObjectId = '',
+    [string] $RecoveryDrillDeviceId = '',
+    [string] $RecoveryDrillGroupId = ''
 )
 
 Set-StrictMode -Version Latest
@@ -2029,7 +2032,8 @@ function Save-DeviceArchive {
         [AllowNull()]
         [object] $Candidate,
         [AllowNull()]
-        [object] $CheckInData
+        [object] $CheckInData,
+        [switch] $RequireRecoveryMaterial
     )
 
     $secretDisplayName = if ([string]::IsNullOrWhiteSpace($Device.displayName)) { 'unnamed-device' } else { $Device.displayName }
@@ -2038,6 +2042,12 @@ function Save-DeviceArchive {
         $bitLockerArchive = @(Get-BitLockerArchive -DeviceId $Device.deviceId)
     }
     catch { throw 'Archive recovery evidence collection failed.' }
+    if ($RequireRecoveryMaterial -and
+        ($null -eq $lapsArchive -or @($lapsArchive.credentials).Count -eq 0 -or
+            @($lapsArchive.credentials | Where-Object { [string]::IsNullOrWhiteSpace($_.password) }).Count -gt 0 -or
+            $bitLockerArchive.Count -eq 0)) {
+        throw 'The recovery drill requires escrowed LAPS and BitLocker material before archival.'
+    }
     $archivedAt = (Get-Date).ToUniversalTime().ToString('o')
     $payload = Build-ArchivePayload -Device $Device -ArchivedAt $archivedAt -CleanupRunId $CleanupRunId -Candidate $Candidate -CheckInData $CheckInData -LapsArchive $lapsArchive -BitLockerArchive $bitLockerArchive
     $secretName = New-ArchiveSecretName -Prefix $Settings.SecretPrefix -DisplayName $secretDisplayName -EntraObjectId $Device.id
@@ -2141,6 +2151,76 @@ function Save-DeviceArchive {
         $safeRunId = if ($CleanupRunId -match '^[A-Za-z0-9-]{1,128}$') { $CleanupRunId } else { 'unavailable' }
         throw "Archive index write failed after archive creation. ArchiveSecretName=$($archiveReference.SecretName); ArchiveVersion=$($archiveReference.Version); CleanupRunId=$safeRunId."
     }
+}
+
+function Invoke-DeviceRecoveryDrill {
+    param(
+        [string] $ObjectId,
+        [string] $DeviceId,
+        [string] $GroupId
+    )
+
+    $settings = Get-DeviceCleanupSettings
+    foreach ($id in @($ObjectId, $DeviceId, $GroupId, $settings.ExclusionGroupId)) {
+        $parsedId = [guid]::Empty
+        if (-not [guid]::TryParseExact($id, 'D', [ref] $parsedId) -or $parsedId -eq [guid]::Empty) {
+            throw 'The recovery drill requires exact nonempty device, trial group and exclusion group GUIDs.'
+        }
+    }
+    if ($GroupId -ieq $settings.ExclusionGroupId -or
+        $settings.DisableEnabled -or $settings.DeleteEnabled -or
+        $settings.IntuneCheckInAttributeNumber -ne 0 -or $settings.DefenderCheckInAttributeNumber -ne 0 -or
+        $null -ne $settings.DisableBatchOverrideCount -or $settings.AdvancedHuntingEnabled -or
+        $settings.PrimaryArchiveUserCollectionEnabled -or $settings.NotificationsEnabled) {
+        throw 'The recovery drill requires a distinct trial group and inert runbook settings.'
+    }
+
+    $token = Get-ManagedIdentityToken -ResourceUrl $script:GraphResourceUrl
+    # The expanded relationship includes member types omitted by v1.0 /members.
+    $groupUri = "https://graph.microsoft.com/v1.0/groups/${GroupId}?`$expand=members"
+    $group = Invoke-JsonRestMethod -Method 'GET' -Uri $groupUri -AccessToken $token
+    $groupFields = @('id','groupTypes','securityEnabled','mailEnabled','members')
+    if ($group -isnot [pscustomobject] -or
+        @($groupFields | Where-Object { $null -eq $group.PSObject.Properties[$_] }).Count -ne 0 -or
+        $group.id -isnot [string] -or $group.id -ine $GroupId -or
+        $group.groupTypes -isnot [array] -or $group.groupTypes.Count -ne 0 -or
+        -not [object]::Equals($group.securityEnabled, $true) -or -not [object]::Equals($group.mailEnabled, $false) -or
+        $null -ne $group.PSObject.Properties['@odata.nextLink'] -or
+        $null -ne $group.PSObject.Properties['members@odata.nextLink'] -or
+        $group.members -isnot [array] -or $group.members.Count -ne 1) {
+        throw 'The trial group must be a static security group with exactly the selected device as its sole direct member.'
+    }
+    $member = $group.members[0]
+    if ($member -isnot [pscustomobject] -or $null -eq $member.PSObject.Properties['@odata.type'] -or
+        $null -eq $member.PSObject.Properties['id'] -or $member.'@odata.type' -cne '#microsoft.graph.device' -or
+        $member.id -isnot [string] -or $member.id -ine $ObjectId) {
+        throw 'The trial group must contain exactly the selected device as its sole direct member.'
+    }
+
+    $excluded = Get-ExcludedDeviceIdSet -GroupId $settings.ExclusionGroupId
+    if ($excluded -isnot [hashtable] -or $excluded.ContainsKey($ObjectId)) {
+        throw 'The recovery drill target is protected or its exclusion status is unverified.'
+    }
+
+    $uri = "https://graph.microsoft.com/v1.0/devices/${ObjectId}?`$select=id,deviceId,displayName,accountEnabled,operatingSystem,operatingSystemVersion,trustType,approximateLastSignInDateTime"
+    $device = Invoke-JsonRestMethod -Method 'GET' -Uri $uri -AccessToken $token
+    $required = @('id','deviceId','accountEnabled','displayName','operatingSystem','operatingSystemVersion','trustType','approximateLastSignInDateTime')
+    if ($device -isnot [pscustomobject] -or @($required | Where-Object { $null -eq $device.PSObject.Properties[$_] }).Count -ne 0 -or
+        $device.id -isnot [string] -or $device.id -ine $ObjectId -or
+        $device.deviceId -isnot [string] -or $device.deviceId -ine $DeviceId -or
+        $device.accountEnabled -isnot [bool] -or -not $device.accountEnabled -or
+        $device.operatingSystem -isnot [string] -or $device.operatingSystem -ine 'Windows') {
+        throw 'The refreshed recovery drill target does not match the approved Windows device identity and state.'
+    }
+
+    $candidate = [pscustomobject]@{
+        Action = 'RecoveryDrillArchiveOnly'
+        InactiveDays = $null
+        HeartbeatSource = $null
+        HeartbeatTimestamp = $null
+    }
+    Save-DeviceArchive -Device $device -Settings $settings -CleanupRunId ([guid]::NewGuid().ToString()) `
+        -Candidate $candidate -CheckInData $null -RequireRecoveryMaterial
 }
 
 function Invoke-DeviceCleanupJob {
@@ -2469,4 +2549,11 @@ function Invoke-DeviceCleanupJob {
     }
 }
 
-Invoke-DeviceCleanupJob
+if ($PSBoundParameters.ContainsKey('RecoveryDrillObjectId') -or
+    $PSBoundParameters.ContainsKey('RecoveryDrillDeviceId') -or
+    $PSBoundParameters.ContainsKey('RecoveryDrillGroupId')) {
+    Invoke-DeviceRecoveryDrill -ObjectId $RecoveryDrillObjectId -DeviceId $RecoveryDrillDeviceId -GroupId $RecoveryDrillGroupId
+}
+else {
+    Invoke-DeviceCleanupJob
+}

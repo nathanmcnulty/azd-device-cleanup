@@ -30,7 +30,7 @@
       "scope": "tenant",
       "rationale": "Write derived extension attributes, disable stale devices, and delete only explicitly enabled eligible devices after archive and index success.",
       "evidenceState": "code",
-      "evidence": [{"path": "runbooks/DeviceCleanup.ps1", "sha256": "3940ae73043d887fed4a8977ad2762d378600bde22e0032daa68247df2e18e20"}]
+      "evidence": [{"path": "runbooks/DeviceCleanup.ps1", "sha256": "83d5ca0412610de9870f1768dad42afb4bf0f820368626e3337fed338e1d64a0"}]
     },
     {
       "resource": "https://graph.microsoft.com",
@@ -53,10 +53,10 @@
       "phase": "runtime",
       "feature": "exclusion-membership",
       "defaultEnabled": true,
-      "scope": "configured-exclusion-group",
-      "rationale": "Read direct device membership of the configured exclusion group.",
+      "scope": "configured-exclusion-group-and-explicit-disposable-recovery-trial-group",
+      "rationale": "Read direct devices in the configured exclusion group and verify direct membership of the explicitly selected disposable recovery trial group.",
       "evidenceState": "code",
-      "evidence": [{"path": "runbooks/DeviceCleanup.ps1", "sha256": "3940ae73043d887fed4a8977ad2762d378600bde22e0032daa68247df2e18e20"}]
+      "evidence": [{"path": "runbooks/DeviceCleanup.ps1", "sha256": "83d5ca0412610de9870f1768dad42afb4bf0f820368626e3337fed338e1d64a0"}]
     },
     {
       "resource": "https://graph.microsoft.com",
@@ -69,7 +69,7 @@
       "scope": "tenant",
       "rationale": "Read Windows LAPS credentials for an archive-producing delete candidate.",
       "evidenceState": "code",
-      "evidence": [{"path": "runbooks/DeviceCleanup.ps1", "sha256": "3940ae73043d887fed4a8977ad2762d378600bde22e0032daa68247df2e18e20"}]
+      "evidence": [{"path": "runbooks/DeviceCleanup.ps1", "sha256": "83d5ca0412610de9870f1768dad42afb4bf0f820368626e3337fed338e1d64a0"}]
     },
     {
       "resource": "https://graph.microsoft.com",
@@ -82,7 +82,7 @@
       "scope": "tenant",
       "rationale": "Read BitLocker recovery material for an archive-producing delete candidate.",
       "evidenceState": "code",
-      "evidence": [{"path": "runbooks/DeviceCleanup.ps1", "sha256": "3940ae73043d887fed4a8977ad2762d378600bde22e0032daa68247df2e18e20"}]
+      "evidence": [{"path": "runbooks/DeviceCleanup.ps1", "sha256": "83d5ca0412610de9870f1768dad42afb4bf0f820368626e3337fed338e1d64a0"}]
     },
     {
       "resource": "https://graph.microsoft.com",

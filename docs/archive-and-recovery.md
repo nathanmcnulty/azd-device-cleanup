@@ -196,3 +196,50 @@ Before you rely on this in production, run at least one full recovery drill with
 5. Validate that the LAPS and BitLocker material is sufficient for your real operator process, then document where your team stores or records the recovery outcome.
 
 This solution preserves **recovery material and cleanup evidence**, not a full device restore workflow. Re-enrollment, domain rejoin, and any downstream Intune or Defender cleanup still follow your existing operational process.
+
+### Disposable-only archive rehearsal
+
+Use a new task-owned, Entra-joined Windows fixture with its own BitLocker and
+LAPS escrow. Bind the exact Entra object ID, device ID, tenant, subscription,
+automation account, and private archive. Name the recovery operator and
+witness, and agree on endpoint and archive disposition before admission.
+Keep the existing schedule, standing devices and tenant policies outside this
+rehearsal. Select a fresh, static trial group with the fixture as its only
+direct member and keep a distinct configured protection group. Verify those
+ownership, complete direct membership and Azure target bindings independently
+before running the job. The runbook uses the documented expanded-members
+relationship to cover member types that the v1.0 list-members route can omit.
+[Microsoft Graph group membership guidance](https://learn.microsoft.com/en-us/graph/api/group-list-members?view=graph-rest-1.0)
+
+Use one separately authorized manual job on the dedicated inert deployment.
+Supply all three manual-only arguments, `RecoveryDrillObjectId`,
+`RecoveryDrillDeviceId`, and `RecoveryDrillGroupId`. Require both lifecycle
+flags false, both attribute slots zero, no batch override, and Advanced
+Hunting, primary-user collection and notifications off. Do not add these
+arguments to a schedule. Partial or malformed selectors stop the job instead
+of invoking ordinary lifecycle evaluation.
+
+The drill checks a complete singleton trial group, checks protection-group
+membership, and re-reads the exact enabled Windows device and device ID before
+reading escrow. It requires both LAPS and BitLocker evidence before creating
+the payload and index with the maintained writer. Its
+`RecoveryDrillArchiveOnly` receipt contains the exact secret version and
+index name without recovery values. The job does no lifecycle evaluation,
+device writes or notification delivery. A transport failure after an
+acknowledged payload write can leave an unindexed version. Reconcile the exact
+private archive state before authorizing any retry.
+
+First verify that the fixture is refused while protected on the dedicated
+lab deployment, with no new archive version. Run the positive case with the
+same exact fixture only after the lab owner verifies group membership and
+separately authorizes the positive case. Check that metadata-only discovery
+withholds recovery values, and let the authorized operator retrieve the exact
+version and perform the agreed on-device recovery step while the witness
+records the outcome without capturing credentials. Confirm that the fixture
+identity and account-enabled state match the preflight snapshot. Record exact
+cleanup or intentional retention for the fixture, groups, workload identity,
+grants and archive, including any purge-protected retention.
+
+This drill qualifies recovery without deletion. If acceptance specifically
+requires restoration after Entra object deletion, that is a separate operation
+with its own exact target and authorization.

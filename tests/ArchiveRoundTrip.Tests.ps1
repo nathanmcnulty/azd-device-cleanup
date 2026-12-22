@@ -40,6 +40,10 @@ Describe 'Offline lifecycle archive round trip' {
                             switch -Exact ($request.AbsolutePath) {
                                 '/v1.0/devices' { return [pscustomobject]@{ value = @($Fixture.Device) } }
                                 "/v1.0/devices/$($Fixture.Device.id)" { return $Fixture.Device }
+                                "/v1.0/groups/$($Fixture.TrialGroupId)" {
+                                    [uri]::UnescapeDataString($request.Query) | Should -BeExactly '?$expand=members'
+                                    return $Fixture.TrialGroup
+                                }
                                 "/v1.0/groups/$($Fixture.Settings.ExclusionGroupId)/members/microsoft.graph.device" {
                                     $Fixture.MembershipReads++
                                     $members = @()
@@ -94,7 +98,11 @@ Describe 'Offline lifecycle archive round trip' {
                     throw 'Unexpected fixture writer request.'
                 }
 
-                Export-ModuleMember -Function Invoke-DeviceCleanupJob
+                $entrypoint = 'param([string]$RecoveryDrillObjectId, [string]$RecoveryDrillDeviceId, [string]$RecoveryDrillGroupId)' +
+                    [Environment]::NewLine + $ast.EndBlock.Statements[-1].Extent.Text
+                Set-Item -Path Function:Invoke-ArchiveFixtureEntrypoint -Value ([scriptblock]::Create($entrypoint))
+
+                Export-ModuleMember -Function Invoke-DeviceCleanupJob, Invoke-DeviceRecoveryDrill, Invoke-ArchiveFixtureEntrypoint
             }
             else {
                 function Ensure-AzureCli {}
@@ -165,6 +173,13 @@ Describe 'Offline lifecycle archive round trip' {
             operatingSystem = 'Windows'; operatingSystemVersion = '11'; trustType = 'AzureAd'
             extensionAttributes = $null
         }
+        $script:fixture.TrialGroupId = '55555555-5555-4555-8555-555555555555'
+        $script:fixture.TrialGroup = [pscustomobject]@{
+            id = $script:fixture.TrialGroupId; groupTypes = @(); securityEnabled = $true; mailEnabled = $false
+            members = @([pscustomobject]@{
+            id = $script:fixture.Device.id
+            '@odata.type' = '#microsoft.graph.device'
+        }) }
         $script:fixture.Laps = [pscustomobject]@{ credentials = @([pscustomobject]@{
             accountName = 'fixture'; accountSid = 'fixture'; backupDateTime = '2020-01-01T00:00:00Z'
             passwordBase64 = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes('OFFLINE-LAPS-FIXTURE'))
@@ -176,6 +191,72 @@ Describe 'Offline lifecycle archive round trip' {
         $script:fixture.Store = @{}
         $script:fixture.ReaderRequests = [System.Collections.Generic.List[string]]::new()
         $script:fixture.WriterRequests = [System.Collections.Generic.List[object]]::new()
+    }
+
+    Context 'Disposable-only recovery drill' {
+        BeforeEach {
+            $script:fixture.Settings.DeleteEnabled = $false
+            $script:fixture.Device.accountEnabled = $true
+            $script:fixture.Keys = @([pscustomobject]@{
+                id = '66666666-6666-4666-8666-666666666666'
+                deviceId = $script:fixture.Device.deviceId
+                createdDateTime = '2020-01-01T00:00:00Z'
+                volumeType = 'operatingSystemVolume'
+            })
+            $script:drill = @{
+                ObjectId = $script:fixture.Device.id
+                DeviceId = $script:fixture.Device.deviceId
+                GroupId = $script:fixture.TrialGroupId
+            }
+        }
+
+        It 'archives and recovers one exact enabled device without enumerating or mutating devices' {
+            $receipt = Invoke-ArchiveFixtureEntrypoint -RecoveryDrillObjectId $drill.ObjectId `
+                -RecoveryDrillDeviceId $drill.DeviceId -RecoveryDrillGroupId $drill.GroupId
+            $script:fixture.Store.Count | Should -Be 2
+            $script:fixture.Deletions | Should -Be 0
+            @($script:fixture.WriterRequests | Where-Object Path -eq '/v1.0/devices').Count | Should -Be 0
+            @($script:fixture.WriterRequests | Where-Object Method -ne 'GET').Count | Should -Be 2
+            $receipt | ConvertTo-Json | Should -Not -Match 'OFFLINE-LAPS|OFFLINE-BITLOCKER'
+            $view = Invoke-ArchivedDeviceLookup -KeyVaultName 'archive-fixture' -SecretName $receipt.SecretName -ArchiveVersion $receipt.SecretVersion -ShowRecoveryMaterial -AsJson | ConvertFrom-Json -DateKind String
+            $view.cleanupContext.action | Should -BeExactly 'RecoveryDrillArchiveOnly'
+            $view.device.deviceId | Should -BeExactly $drill.DeviceId
+            $view.lapsCredentialCount | Should -Be 1
+            $view.bitLockerKeyCount | Should -Be 1
+        }
+
+        It 'stops before recovery reads or writes for <reason>' -ForEach @(
+            @{ reason = 'missing device identity'; change = { $script:drill.Remove('DeviceId') } }
+            @{ reason = 'deletion enabled'; change = { $script:fixture.Settings.DeleteEnabled = $true } }
+            @{ reason = 'attribute writes enabled'; change = { $script:fixture.Settings.IntuneCheckInAttributeNumber = 1 } }
+            @{ reason = 'notifications enabled'; change = { $script:fixture.Settings.NotificationsEnabled = $true } }
+            @{ reason = 'another trial group member'; change = { $script:fixture.TrialGroup.members += $script:fixture.TrialGroup.members[0] } }
+            @{ reason = 'paged trial group'; change = { $script:fixture.TrialGroup | Add-Member -NotePropertyName 'members@odata.nextLink' -NotePropertyValue 'https://graph.microsoft.com/continuation' } }
+            @{ reason = 'changed trial group identity'; change = { $script:fixture.TrialGroup.id = '77777777-7777-4777-8777-777777777777' } }
+            @{ reason = 'dynamic trial group'; change = { $script:fixture.TrialGroup.groupTypes = @('DynamicMembership') } }
+            @{ reason = 'non-device trial group member'; change = { $script:fixture.TrialGroup.members[0].'@odata.type' = '#microsoft.graph.servicePrincipal' } }
+            @{ reason = 'nested trial group'; change = { $script:fixture.TrialGroup.members[0].'@odata.type' = '#microsoft.graph.group' } }
+            @{ reason = 'protected fixture'; change = { $script:fixture.ProtectedAt = 'initial' } }
+            @{ reason = 'changed directory device ID'; change = { $script:fixture.Device.deviceId = '77777777-7777-4777-8777-777777777777' } }
+            @{ reason = 'disabled fixture'; change = { $script:fixture.Device.accountEnabled = $false } }
+        ) {
+            & $change
+            { Invoke-DeviceRecoveryDrill @drill } | Should -Throw
+            $script:fixture.Store.Count | Should -Be 0
+            @($script:fixture.WriterRequests | Where-Object { $_.Method -ne 'GET' -or $_.Path -match 'deviceLocalCredentials|bitlocker' }).Count | Should -Be 0
+        }
+
+        It 'refuses an explicitly empty drill selector without falling through to lifecycle inventory' {
+            { Invoke-ArchiveFixtureEntrypoint -RecoveryDrillObjectId '' } | Should -Throw '*exact nonempty*'
+            $script:fixture.WriterRequests.Count | Should -Be 0
+        }
+
+        It 'stops before either vault write when escrow is incomplete' {
+            $script:fixture.Keys = @()
+            { Invoke-DeviceRecoveryDrill @drill } | Should -Throw '*requires escrowed LAPS and BitLocker*'
+            $script:fixture.Store.Count | Should -Be 0
+            @($script:fixture.WriterRequests | Where-Object Method -ne 'GET').Count | Should -Be 0
+        }
     }
 
     It 'preserves archive and historical reader output for <count> BitLocker entries' -ForEach @(
