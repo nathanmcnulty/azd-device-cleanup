@@ -831,6 +831,10 @@ function Invoke-ArchivedDeviceLookup {
   }
   $indexSecret = Get-KeyVaultSecretValue -VaultName $KeyVaultName -SecretName $selected.IndexSecretName -ExpectedContentType 'application/vnd.azd-device-cleanup.archive-index+json;v=1'
   $indexValue = ConvertFrom-ValidatedArchiveIndex -SecretResponse $indexSecret -TagSummary $selected -VaultName $KeyVaultName
+  if (-not [string]::IsNullOrWhiteSpace($PrimaryUserPrincipalName) -and
+      $indexValue.primaryUserPrincipalName -cne $selected.PrimaryUserPrincipalName) {
+    throw 'The archive index no longer matches the selected primary user.'
+  }
   $selectedVersion = [string]$indexValue.archiveSecretVersion
   $secret = Get-KeyVaultSecretValue -VaultName $KeyVaultName -SecretName $secretName -Version $selectedVersion -ExpectedContentType 'application/json'
   $secret = Assert-KeyVaultSecretResponse -Response $secret -VaultName $KeyVaultName -SecretName $secretName -Version $selectedVersion -ExpectedContentType 'application/json'

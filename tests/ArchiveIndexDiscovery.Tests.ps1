@@ -118,6 +118,35 @@ Describe 'Version-bound archive index discovery and recovery' {
         $output | Should -Not -Match 'RECOVERY_SENTINEL'
     }
 
+    It 'stops before reading an archive when the selected index UPN changes after discovery' {
+        $script:updatedIndexResponse = (New-IndexFixture -Upn 'other@example.com').Response
+        Mock Get-KeyVaultSecretValue {
+            param($VaultName,$SecretName,$Version,$ExpectedContentType)
+            $script:valueCalls += [pscustomobject]@{Name=$SecretName;Version=$Version}
+            if ($SecretName -eq $script:index.Name) {
+                if ($script:valueCalls.Count -eq 1) { return $script:index.Response }
+                return $script:updatedIndexResponse
+            }
+            $script:archiveResponse
+        }
+
+        $output = @()
+        $message = try {
+            $output = @(Invoke-ArchivedDeviceLookup -KeyVaultName 'archive-vault' -PrimaryUserPrincipalName 'user@example.com' -ShowRecoveryMaterial -AsJson)
+        } catch { $_.Exception.Message }
+        $message | Should -BeExactly 'The archive index no longer matches the selected primary user.'
+        $output.Count | Should -Be 0
+        $script:valueCalls.Count | Should -Be 2
+        Should -Invoke Get-KeyVaultSecretValue -Times 0 -Exactly -ParameterFilter { $SecretName -eq 'archive-device' }
+    }
+
+    It 'recovers the same exact index after a case-insensitive UPN search' {
+        $output = Invoke-ArchivedDeviceLookup -KeyVaultName 'archive-vault' -PrimaryUserPrincipalName 'USER@example.com' -ShowRecoveryMaterial -AsJson
+        $output | Should -Match 'RECOVERY_SENTINEL'
+        $script:valueCalls.Count | Should -Be 3
+        $script:valueCalls[2].Version | Should -BeExactly '11111111111111111111111111111111'
+    }
+
     It 'recovers the exact indexed archive version after validating the index value' {
         $output=@(Invoke-ArchivedDeviceLookup -KeyVaultName 'archive-vault' -ArchiveVersion '11111111111111111111111111111111' -ShowRecoveryMaterial -AsJson *>&1)|Out-String
         $script:valueCalls.Count | Should -Be 2
