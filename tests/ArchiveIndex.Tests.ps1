@@ -189,6 +189,52 @@ Describe 'Bounded primary archive user collection' {
         $script:lapsUri | Should -Be 'https://graph.microsoft.com/v1.0/directory/deviceLocalCredentials/entra-object-1?$select=credentials'
     }
 
+    It 'validates the matching LAPS response ID before decoding the synthetic payload' {
+        Mock Get-GraphObject {
+            [pscustomobject]@{
+                id = 'AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA'
+                deviceName = 'fixture'
+                lastBackupDateTime = '2026-01-01T00:00:00Z'
+                refreshDateTime = $null
+                credentials = @([pscustomobject]@{
+                    accountName = 'fixture'; accountSid = 'fixture'
+                    backupDateTime = '2026-01-01T00:00:00Z'; passwordBase64 = 'synthetic-input'
+                })
+            }
+        }
+        Mock Decode-LapsPassword { 'synthetic-decoded' }
+        $archive = Get-LapsArchive -EntraObjectId 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+        $archive.credentials[0].password | Should -BeExactly 'synthetic-decoded'
+        Should -Invoke Decode-LapsPassword -Times 1 -Exactly -ParameterFilter { $PasswordBase64 -eq 'synthetic-input' }
+    }
+
+    It 'rejects <identityCase> LAPS identity before decoding' -ForEach @(
+        @{ identityCase = 'missing'; idFields = @{} }
+        @{ identityCase = 'null'; idFields = @{ id = $null } }
+        @{ identityCase = 'malformed'; idFields = @{ id = 'not-a-guid' } }
+        @{ identityCase = 'nonscalar'; idFields = @{ id = @('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa') } }
+        @{ identityCase = 'conflicting'; idFields = @{ id = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb' } }
+    ) {
+        $script:lapsResponse = [pscustomobject]($idFields + @{
+            credentials = @([pscustomobject]@{ passwordBase64 = 'synthetic-input' })
+        })
+        Mock Get-GraphObject { $script:lapsResponse }
+        Mock Decode-LapsPassword { throw 'Synthetic decode must not be reached.' }
+        { Get-LapsArchive -EntraObjectId 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' } |
+            Should -Throw 'The LAPS response does not identify the selected Entra device object.'
+        Should -Invoke Decode-LapsPassword -Times 0 -Exactly
+    }
+
+    It 'keeps missing escrow and an identified empty credential collection distinct from a mismatched response' {
+        Mock Get-GraphObject {
+            $response = [System.Net.Http.HttpResponseMessage]::new([System.Net.HttpStatusCode]::NotFound)
+            throw [Microsoft.PowerShell.Commands.HttpResponseException]::new('Synthetic missing escrow.', $response)
+        }
+        Get-LapsArchive -EntraObjectId 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' | Should -BeNullOrEmpty
+        Mock Get-GraphObject { [pscustomobject]@{id='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';credentials=@()} }
+        Get-LapsArchive -EntraObjectId 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' | Should -BeNullOrEmpty
+    }
+
     It 'performs zero Graph calls when disabled' {
         Mock Invoke-JsonRestMethod { $script:calls++; throw 'unexpected' }
         (Get-PrimaryArchiveUser -Device $script:device -Enabled $false).State | Should -Be 'Disabled'

@@ -1151,6 +1151,14 @@ function Get-LapsArchive {
         return $null
     }
 
+    $responseId = $raw.PSObject.Properties['id']
+    $parsedId = [guid]::Empty
+    if ($raw -isnot [pscustomobject] -or $null -eq $responseId -or $responseId.Value -isnot [string] -or
+        -not [guid]::TryParseExact($responseId.Value, 'D', [ref] $parsedId) -or $parsedId -eq [guid]::Empty -or
+        -not [string]::Equals($responseId.Value, $EntraObjectId, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'The LAPS response does not identify the selected Entra device object.'
+    }
+
     $credentials = @()
     foreach ($entry in @($raw.credentials)) {
         $credentials += [ordered]@{
