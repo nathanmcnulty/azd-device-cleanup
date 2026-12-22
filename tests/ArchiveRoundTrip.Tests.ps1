@@ -264,6 +264,13 @@ Describe 'Offline lifecycle archive round trip' {
             @($script:fixture.WriterRequests | Where-Object { $_.Method -ne 'GET' -or $_.Path -match 'bitlocker' }).Count | Should -Be 0
         }
 
+        It 'stops before archive and BitLocker reads for an invalid synthetic LAPS password payload' {
+            $script:fixture.Laps.credentials[0].passwordBase64 = 'QQ=='
+            { Invoke-DeviceRecoveryDrill @drill } | Should -Throw 'Archive recovery evidence collection failed.'
+            $script:fixture.Store.Count | Should -Be 0
+            @($script:fixture.WriterRequests | Where-Object { $_.Method -ne 'GET' -or $_.Path -match 'bitlocker' }).Count | Should -Be 0
+        }
+
         It 'stops before either vault write when escrow is incomplete' {
             $script:fixture.Keys = @()
             { Invoke-DeviceRecoveryDrill @drill } | Should -Throw '*requires escrowed LAPS and BitLocker*'

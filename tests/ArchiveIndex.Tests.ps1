@@ -241,6 +241,37 @@ Describe 'Bounded primary archive user collection' {
         Get-LapsArchive -DeviceId 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' | Should -BeNullOrEmpty
     }
 
+    It 'rejects a scalar LAPS credential collection before decoding' {
+        Mock Get-GraphObject {
+            [pscustomobject]@{
+                id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+                deviceName = 'fixture'; lastBackupDateTime = $null; refreshDateTime = $null
+                credentials = [pscustomobject]@{
+                    accountName = 'fixture'; accountSid = 'fixture'; backupDateTime = $null
+                    passwordBase64 = 'synthetic-input'
+                }
+            }
+        }
+        Mock Decode-LapsPassword { 'synthetic-decoded' }
+        { Get-LapsArchive -DeviceId 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' } |
+            Should -Throw '*invalid credential collection*'
+        Should -Invoke Decode-LapsPassword -Times 0 -Exactly
+    }
+
+    It 'preserves valid UTF-16LE synthetic LAPS values' {
+        Decode-LapsPassword -PasswordBase64 ([Convert]::ToBase64String(
+            [Text.Encoding]::Unicode.GetBytes('synthetic-password'))) | Should -BeExactly 'synthetic-password'
+    }
+
+    It 'rejects invalid synthetic LAPS encoding without returning a replacement string: <encodingCase>' -ForEach @(
+        @{ encodingCase = 'odd byte count'; encoded = 'QQ==' }
+        @{ encodingCase = 'unpaired surrogate'; encoded = 'ANg=' }
+        @{ encodingCase = 'synthetic invalid Base64'; encoded = 'invalid!' }
+        @{ encodingCase = 'empty decoded payload'; encoded = '   ' }
+    ) {
+        { Decode-LapsPassword -PasswordBase64 $encoded } | Should -Throw '*invalid password encoding*'
+    }
+
     It 'performs zero Graph calls when disabled' {
         Mock Invoke-JsonRestMethod { $script:calls++; throw 'unexpected' }
         (Get-PrimaryArchiveUser -Device $script:device -Enabled $false).State | Should -Be 'Disabled'

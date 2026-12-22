@@ -1123,8 +1123,18 @@ function Decode-LapsPassword {
         [string] $PasswordBase64
     )
 
-    $bytes = [Convert]::FromBase64String($PasswordBase64)
-    return [Text.Encoding]::Unicode.GetString($bytes)
+    try {
+        $bytes = [Convert]::FromBase64String($PasswordBase64)
+        $utf16 = [Text.UnicodeEncoding]::new($false, $false, $true)
+        $password = $utf16.GetString($bytes)
+    }
+    catch {
+        throw 'The LAPS response contains invalid password encoding.'
+    }
+    if ($password.Length -eq 0) {
+        throw 'The LAPS response contains invalid password encoding.'
+    }
+    return $password
 }
 
 function Get-LapsArchive {
@@ -1162,8 +1172,17 @@ function Get-LapsArchive {
         throw 'The LAPS response does not identify the selected deviceId.'
     }
 
+    $credentialField = $raw.PSObject.Properties['credentials']
+    if ($null -eq $credentialField -or $credentialField.Value -isnot [array]) {
+        throw 'The LAPS response contains an invalid credential collection.'
+    }
+
     $credentials = @()
-    foreach ($entry in @($raw.credentials)) {
+    foreach ($entry in $credentialField.Value) {
+        if ($entry -isnot [pscustomobject] -or $null -eq $entry.PSObject.Properties['passwordBase64'] -or
+            $entry.passwordBase64 -isnot [string] -or [string]::IsNullOrEmpty($entry.passwordBase64)) {
+            throw 'The LAPS response contains an invalid credential record.'
+        }
         $credentials += [ordered]@{
             accountName = $entry.accountName
             accountSid = $entry.accountSid
