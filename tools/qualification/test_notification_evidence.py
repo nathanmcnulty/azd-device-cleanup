@@ -1,5 +1,7 @@
 import json
+import os
 from pathlib import Path
+import stat
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -17,6 +19,31 @@ class NotificationEvidenceTests(unittest.TestCase):
 
     def cases(self):
         return json.loads(self.receipt.read_text())["cases"]
+
+    @unittest.skipUnless(os.name == "posix", "POSIX directory sync")
+    def test_checkpoint_syncs_file_then_renamed_entry_and_new_directory(self):
+        directory = self.directory.parent / "ordered"
+        receipt = directory / "notification-evidence.json"
+        events = []
+        fsync = os.fsync
+        directory_inode = self.directory.parent.stat().st_ino
+
+        def record_sync(fd):
+            info = os.fstat(fd)
+            if stat.S_ISDIR(info.st_mode):
+                self.assertTrue(receipt.is_file(), "directory sync must follow replacement")
+                events.append("parent" if info.st_ino == directory_inode else "checkpoint")
+            else:
+                events.append("file")
+            fsync(fd)
+
+        with patch("notification_evidence.os.fsync", side_effect=record_sync):
+            evidence = NotificationEvidence(directory, "a" * 40, "c" * 64)
+            self.assertEqual(events, ["file", "checkpoint", "parent"])
+            events.clear()
+            with evidence.case():
+                pass
+            self.assertEqual(events, ["file", "checkpoint", "file", "checkpoint"])
 
     def test_partial_child_failure_preserves_declarations_and_first_child(self):
         with self.assertRaisesRegex(RuntimeError, "private callback"):
