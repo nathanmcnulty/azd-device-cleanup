@@ -271,6 +271,17 @@ child status or save exception messages, callback URLs, recipient details,
 request or response bodies, or Azure run identifiers. Run the offline tests
 with `python3 -B -m unittest discover -s tools/qualification`.
 
+For an offline check of the required pairs, pass the saved checkpoint bytes,
+the exact reviewed plan bytes, and the expected source commit to
+`verify_required_pairs` from `tools/qualification/verify_notification_evidence.py`.
+For this verifier, the plan is a JSON array of accepted cases. Each case is an
+array of expected envelope, Teams, and email statuses in that order, for
+example `[["Succeeded","Skipped","Skipped"]]`. Use the SHA-256 of those exact
+plan bytes when constructing the recorder. The verifier returns the full pair
+count or raises `ValueError`. Keep rejection controls such as HTTP 400 in
+separate evidence. The checkpoint pair count does not verify HTTP responses,
+provider run identity, receiver capture, protected history, or human delivery.
+
 This tool records observations for future runs. The October 2026 case-level
 evidence remains required for the nine originally deferred pairs under
 [CLEAN-007](https://github.com/nathanmcnulty/azd-device-cleanup/issues/25).
