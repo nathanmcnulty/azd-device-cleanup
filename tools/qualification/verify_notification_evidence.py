@@ -16,9 +16,15 @@ def _unique_object(pairs):
     return result
 
 
+def _reject_constant(_):
+    raise ValueError("Invalid JSON number")
+
+
 def _decode(data, label):
     try:
-        return json.loads(data.decode("utf-8"), object_pairs_hook=_unique_object)
+        return json.loads(
+            data.decode("utf-8"), object_pairs_hook=_unique_object, parse_constant=_reject_constant
+        )
     except (UnicodeError, ValueError, RecursionError):
         raise ValueError(f"Invalid {label} JSON") from None
 

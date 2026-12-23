@@ -75,6 +75,13 @@ class VerifyRequiredPairsTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     verify_required_pairs(checkpoint, plan, revision)
 
+    def test_rejects_invalid_json_constants_even_in_an_ignored_field(self):
+        self.record()
+        for constant in (b"NaN", b"Infinity", b"-Infinity"):
+            checkpoint = b'{"extra":' + constant + b',' + self.checkpoint[1:]
+            with self.subTest(constant=constant), self.assertRaisesRegex(ValueError, "Invalid checkpoint JSON"):
+                verify_required_pairs(checkpoint, self.plan, REVISION)
+
     def test_rejects_missing_duplicate_or_reordered_cases_and_pairs(self):
         self.record()
         for mutation in (
