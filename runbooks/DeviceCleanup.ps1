@@ -2239,8 +2239,9 @@ function Invoke-DeviceRecoveryDrill {
         $device.id -isnot [string] -or $device.id -ine $ObjectId -or
         $device.deviceId -isnot [string] -or $device.deviceId -ine $DeviceId -or
         $device.accountEnabled -isnot [bool] -or -not $device.accountEnabled -or
-        $device.operatingSystem -isnot [string] -or $device.operatingSystem -ine 'Windows') {
-        throw 'The refreshed recovery drill target does not match the approved Windows device identity and state.'
+        $device.operatingSystem -isnot [string] -or $device.operatingSystem -ine 'Windows' -or
+        -not [object]::Equals('AzureAd', $device.trustType)) {
+        throw 'The refreshed recovery drill target does not match the approved Entra-joined Windows device identity and state.'
     }
 
     $candidate = [pscustomobject]@{
