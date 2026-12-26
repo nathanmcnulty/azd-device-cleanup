@@ -75,6 +75,8 @@ Run the preflight validator from the initialized project:
 .\scripts\preflight.ps1
 ```
 
+The deployment validator uses Az.Automation 1.13.0 or later for Azure Automation readback and installs a compatible version if needed.
+
 The validator checks workload permissions, Key Vault RBAC and purge protection, groups and membership rules, the published runbook and schedule, the resource-group lock, the Logic App, and a safe Automation job with both disable and delete actions turned off.
 
 Then:

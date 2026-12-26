@@ -153,11 +153,12 @@ function Ensure-AzureCli {
 }
 
 function Ensure-AzAutomationModule {
-  if (-not (Get-Module -ListAvailable -Name Az.Automation)) {
-    Install-Module Az.Automation -Scope CurrentUser -Force -AllowClobber -ErrorAction Stop
+  $minimumVersion = [version]'1.13.0'
+  if (-not (Get-Module -ListAvailable -Name Az.Automation | Where-Object Version -ge $minimumVersion)) {
+    Install-Module Az.Automation -MinimumVersion $minimumVersion -Scope CurrentUser -Force -AllowClobber -ErrorAction Stop
   }
 
-  Import-Module Az.Automation -ErrorAction Stop
+  Import-Module Az.Automation -MinimumVersion $minimumVersion -ErrorAction Stop
 }
 
 function Get-AzdEnvironmentValues {
