@@ -227,8 +227,43 @@ Describe 'Offline lifecycle archive round trip' {
             $view = Invoke-ArchivedDeviceLookup -KeyVaultName 'archive-fixture' -SecretName $receipt.SecretName -ArchiveVersion $receipt.SecretVersion -ShowRecoveryMaterial -AsJson | ConvertFrom-Json -DateKind String
             $view.cleanupContext.action | Should -BeExactly 'RecoveryDrillArchiveOnly'
             $view.device.deviceId | Should -BeExactly $drill.DeviceId
+            $view.device.trustType | Should -BeExactly 'AzureAd'
             $view.lapsCredentialCount | Should -Be 1
             $view.bitLockerKeyCount | Should -Be 1
+        }
+
+        It 'rejects <reason> before any recovery drill archive work' -ForEach @(
+            @{ reason = 'Workplace registration'; trust = 'Workplace' }
+            @{ reason = 'hybrid join'; trust = 'ServerAd' }
+            @{ reason = 'unknown trust'; trust = 'Unsupported' }
+            @{ reason = 'missing trust'; trust = $null; missing = $true }
+            @{ reason = 'null trust'; trust = $null }
+            @{ reason = 'empty trust'; trust = '' }
+            @{ reason = 'padded trust'; trust = 'AzureAd ' }
+            @{ reason = 'wrong case'; trust = 'azuread' }
+            @{ reason = 'embedded null'; trust = "Azure`0Ad" }
+            @{ reason = 'boolean trust'; trust = $true }
+            @{ reason = 'array trust'; trust = @('AzureAd') }
+            @{ reason = 'object trust'; trust = [pscustomobject]@{ value = 'AzureAd' } }
+        ) {
+            if ($_.missing) { $script:fixture.Device.PSObject.Properties.Remove('trustType') }
+            else { $script:fixture.Device.trustType = $trust }
+            Mock Save-DeviceArchive -ModuleName OfflineArchiveWriter { throw 'Unexpected archive call.' }
+
+            { Invoke-ArchiveFixtureEntrypoint -RecoveryDrillObjectId $drill.ObjectId `
+                -RecoveryDrillDeviceId $drill.DeviceId -RecoveryDrillGroupId $drill.GroupId } |
+                Should -Throw '*refreshed recovery drill target*'
+
+            Should -Invoke Save-DeviceArchive -ModuleName OfflineArchiveWriter -Exactly -Times 0
+            @($script:fixture.WriterRequests.Path) | Should -Be @(
+                "/v1.0/groups/$($drill.GroupId)"
+                "/v1.0/groups/$($script:fixture.Settings.ExclusionGroupId)/members/microsoft.graph.device"
+                "/v1.0/devices/$($drill.ObjectId)"
+            )
+            @($script:fixture.WriterRequests.Method) | Should -Be @('GET', 'GET', 'GET')
+            $script:fixture.Store.Count | Should -Be 0
+            $script:fixture.ReaderRequests.Count | Should -Be 0
+            $script:fixture.Deletions | Should -Be 0
         }
 
         It 'stops before recovery reads or writes for <reason>' -ForEach @(
