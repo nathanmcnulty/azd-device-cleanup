@@ -285,3 +285,60 @@ provider run identity, receiver capture, protected history, or human delivery.
 This tool records observations for future runs. The October 2026 case-level
 evidence remains required for the nine originally deferred pairs under
 [CLEAN-007](https://github.com/nathanmcnulty/azd-device-cleanup/issues/25).
+
+### Checking the proposed eight-case replacement offline
+
+Use `verify_current_matrix` in the same verifier for this narrower check. The
+replacement still needs owner approval. The proposed plan has the following
+order, with each row encoded as three status strings in a JSON array.
+
+| Case | Envelope | Teams | Email |
+| --- | --- | --- | --- |
+| all-success | Succeeded | Succeeded | Succeeded |
+| all-failure | Failed | Failed | Failed |
+| all-skipped | Skipped | Skipped | Skipped |
+| mixed-envelope-failed | Failed | Succeeded | Skipped |
+| mixed-teams-failed | Skipped | Failed | Succeeded |
+| mixed-email-failed | Succeeded | Skipped | Failed |
+| teams-only | Skipped | Succeeded | Skipped |
+| email-only | Skipped | Skipped | Succeeded |
+
+The exact plan bytes are the JSON array of those arrays without case names,
+UTF-8 without BOM, two-space indentation and a final LF, as in
+`test_current_matrix.py`. SHA-256 is
+`63fd1316254f3541a23c39f2fd23ee1cbf2182f3f290003c2e35d2907f4249a1`.
+A change to this matrix needs a new review and pin.
+
+Pass checkpoint, plan and private readback JSON bytes, in that order. Supply
+three independent keyword arguments from outside those documents.
+
+- `source_revision` is the selected workflow source commit (40 lowercase hex).
+- `approved_plan_sha256` comes from the reviewed plan approval.
+- `expected_runs` maps each recorded case name to its distinct provider run
+  fingerprint from the independent invocation record. Use lowercase SHA-256
+  hex of the exact UTF-8 full workflow run resource ID, without normalization.
+  Keep the IDs and fingerprints private.
+
+The readback document contains only integer `schemaVersion` 1, `sourceRevision`,
+`casePlanSha256`, `checkpointSha256` (exact recorder file bytes) and ordered
+`cases`. Each case has `name`, `evaluated` and `children`. The evaluated read has
+`runSha256` and `outputs`, the three named evaluated entries with their actual
+`type` and `value`. Preserve missing fields and error presence (an empty
+`error` marker suffices to fail). Each of the three ordered child reads has
+`action`, `runSha256` and `status`. Derive each observation's fingerprint from
+its own returned run identity, using the parent run of each exact HTTP action.
+Never copy the expected fingerprint onto observations or backfill a checkpoint
+from the plan. Even `Skipped` requires an explicit read. Compose diagnostics
+and expression fallbacks cannot supply missing evidence.
+
+Only eight completed cases return 24. All rejections raise `ValueError`.
+`RequiredOutputsIncomplete` identifies missing or invalid pairs or readbacks.
+`DownstreamFailure` identifies a recorded receiver or history failure after
+all recorded pairs checked out. A stopped prefix needs only its recorded run
+pins for this diagnosis and cannot pass. Invalid bindings, interruptions and
+unfinished cases also cannot pass. Preserve the original checkpoint on failure.
+
+This checks consistency of supplied records. It cannot authenticate their
+origin, establish authorization, recover the historical nine pairs or prove
+HTTP rejection, receiver capture, protected-history denial, cleanup or
+recipient-visible delivery. Those checks remain separate.
