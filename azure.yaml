@@ -2,7 +2,7 @@
 
 name: azd-device-cleanup
 metadata:
-  template: azd-device-cleanup@0.1.0
+  template: azd-device-cleanup@0.1.1
 infra:
   provider: bicep
   path: infra

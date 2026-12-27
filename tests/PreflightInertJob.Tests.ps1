@@ -51,6 +51,22 @@ Describe 'Preflight Automation job does not mutate devices' {
         }
     }
 
+    It 'upgrades older Az.Automation and imports a supported version' {
+        Mock Get-Module { [pscustomobject]@{ Version = [version]'1.12.0' } } -ParameterFilter { $ListAvailable -and $Name -eq 'Az.Automation' }
+        function Install-Module {
+            [CmdletBinding()]
+            param($Name, $MinimumVersion, $Scope, [switch]$Force, [switch]$AllowClobber)
+            throw 'Offline tests must never install modules.'
+        }
+        Mock Install-Module { }
+        Mock Import-Module { }
+
+        Ensure-AzAutomationModule
+
+        Should -Invoke Install-Module -Times 1 -Exactly -ParameterFilter { $Name -eq 'Az.Automation' -and $MinimumVersion -eq [version]'1.13.0' }
+        Should -Invoke Import-Module -Times 1 -Exactly -ParameterFilter { $Name -eq 'Az.Automation' -and $MinimumVersion -eq [version]'1.13.0' }
+    }
+
     It 'passes explicit zero attribute slots and false lifecycle flags to the published runbook' {
         $job = Start-PreflightAutomationJob -AutomationAccountId $script:accountId -RunbookName 'cleanup' -AdvancedHuntingEnabled $true -LogicAppNotificationsEnabled $true -ExcludedDeviceGroupId 'ec566a08-466a-4288-922b-fd6a4bffc486'
         $job.ProviderJobId | Should -BeExactly $script:providerGuid

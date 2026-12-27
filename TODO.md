@@ -1,8 +1,7 @@
 # Post-v1 follow-up
 
-> Task tracking moved to [the standardized backlog](docs/backlog.md) and its
-> [canonical JSON](docs/backlog.json). All six follow-ups below are represented
-> there. Keep this list as historical context; update status in the backlog.
+> Track current work in [GitHub Issues](https://github.com/nathanmcnulty/azd-device-cleanup/issues).
+> This document preserves earlier planning context.
 
 - [ ] Add optional Intune cleanup after successful archive + Entra delete.
 - [ ] Add optional Defender for Endpoint cleanup after successful archive + Entra delete.
