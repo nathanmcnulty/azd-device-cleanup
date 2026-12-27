@@ -117,3 +117,24 @@ This removes the Automation Account, schedule, Logic App, managed identity, and 
 ## Security
 
 This workflow can disable devices, read LAPS and BitLocker recovery material, and optionally delete Entra device objects. Keep deletion disabled until the exclusion and recovery processes are proven, restrict recovery-group membership, and treat archive reads as privileged actions.
+
+## Local template upgrades
+
+From the initialized project's root, use the helper from a separate trusted
+Git checkout of the approved target. The checkout must have both version tags.
+Use versions that match the installed source and approved target.
+
+```powershell
+../upstream/scripts/Update-Solution.ps1 -Source ../upstream -From v0.1.0 -To v0.1.1
+```
+
+Review the preview and migration notes before repeating with `-Apply`.
+The helper updates project source and preserves `.azure/`, local reports,
+and GitHub workflows. Follow [Archive and recovery](docs/archive-and-recovery.md) before
+any deployment or recovery operation. An installation without a verified
+source tag needs manual review.
+
+The existing source-attestation run uploads a separate verified
+`azd-solution-update.json` artifact when an annotated stable tag matches
+`azure.yaml` and contains release notes. Put migration and impact notes in the approved tag annotation. Review the notice
+and its provenance before attaching it to a GitHub Release for that same tag.
